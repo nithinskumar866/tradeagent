@@ -93,10 +93,12 @@ def sizing_steps(entry: float, stop: float, capital: float, available_cash: floa
         f"Quantity = the smallest of the three = **{size.qty}**"
         + (f" ({size.reason})." if size.reason else
            f", costing {inr(size.qty * entry, 0)}, with {inr(size.risk_amount)} at risk."),
+    ]
+    if all_in > size.qty:   # only explain why not all-in when the quantity is actually smaller
+        lines.append(
         f"Spending all {inr(capital, 0)} would buy {shares(all_in)}, but a stop-out would then lose "
         f"{inr(all_in * per_share)} ({all_in * per_share / capital * 100:.1f}% of capital) in one trade; "
-        f"the rules cap a loss at {a.risk_per_trade_pct:g}%{' × ' + format(risk_multiplier, 'g') if risk_multiplier != 1 else ''}.",
-    ]
+        f"the rules cap a loss at {a.risk_per_trade_pct:g}%{' × ' + format(risk_multiplier, 'g') if risk_multiplier != 1 else ''}.")
     return lines
 
 

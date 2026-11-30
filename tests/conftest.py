@@ -15,9 +15,12 @@ from swing_agent.config import load_config  # noqa: E402
 
 @pytest.fixture
 def cfg():
-    """The project's config, with a fixed ₹1,00,000 capital so tests don't depend on your own setting."""
+    """The project's config, with fixed ₹1,00,000 capital, 1% risk per trade and 20% max per stock
+    so tests don't depend on your own settings."""
     c = load_config(ROOT / "config.yaml")
     c.account.capital = 100000
+    c.account.risk_per_trade_pct = 1.0
+    c.account.max_position_pct = 20
     return c
 
 

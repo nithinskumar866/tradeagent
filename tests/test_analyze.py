@@ -147,3 +147,15 @@ def test_quantity_for_80_rupee_stock_and_1000_capital(cfg):
     # ₹10 capital: nothing affordable within the limits.
     assert position_size(80, 78, 10, 10, cfg).qty == 0
     assert "too small" in sizing_steps(80, 78, 10, 10, cfg)[3]
+
+
+def test_full_capital_when_risk_and_stock_limits_are_off(cfg):
+    """10% risk and 100% per stock: a ₹146.50 stock with a ₹142.02 stop uses all of ₹1,000 (6 shares)."""
+    from swing_agent.risk import position_size, sizing_steps
+
+    cfg.account.risk_per_trade_pct = 10
+    cfg.account.max_position_pct = 100
+    assert position_size(146.50, 142.02, 1000, 1000, cfg).qty == 6
+    steps = sizing_steps(146.50, 142.02, 1000, 1000, cfg)
+    assert "**22 shares**" in steps[0] and "**6 shares**" in steps[1] and "**6**" in steps[3]
+    assert len(steps) == 4   # no "Spending all … would buy" line when the quantity already is all-in

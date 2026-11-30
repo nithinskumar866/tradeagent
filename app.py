@@ -426,9 +426,11 @@ def page_analyze() -> None:
             (st.warning if cap else st.caption)(a.sizing)
             if p.qty_math:
                 with st.expander("How the quantity was worked out", expanded=True):
-                    st.markdown("\n".join(p.qty_math[:3]))
-                    st.markdown(p.qty_math[3])
-                    st.caption(p.qty_math[4])
+                    st.markdown("\n".join(p.qty_math[:3]))   # the three limits (or a single 'no valid stop' line)
+                    if len(p.qty_math) > 3:
+                        st.markdown(p.qty_math[3])                 # the chosen quantity
+                    if len(p.qty_math) > 4:
+                        st.caption(p.qty_math[4])                  # why not all-in (only when smaller)
             if p.note:
                 st.caption(p.note)
             if p.eta:

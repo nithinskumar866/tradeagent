@@ -1,8 +1,8 @@
 account:
   capital: 10000            # INR
-  risk_per_trade_pct: 1.0    # % of capital risked per trade
+  risk_per_trade_pct: 10     # % of capital risked per trade (10 = off in practice: stops are at most max_stop_pct 8% away)
   max_open_positions: 5
-  max_position_pct: 20       # max % of capital in one stock
+  max_position_pct: 100      # max % of capital in one stock (100 = no limit)
   max_per_sector: 2
 
 universe:
