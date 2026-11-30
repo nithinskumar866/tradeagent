@@ -99,7 +99,7 @@ with st.sidebar:
     st.divider()
     if cfg is not None:
         if st.button("Update data now", help="Download new prices, then scan and save today's report",
-                     use_container_width=True):
+                     width="stretch"):
             from swing_agent.pipeline import daily
 
             with st.spinner("Downloading prices and scanning…"):
@@ -113,7 +113,7 @@ with st.sidebar:
                     st.rerun()
                 except Exception as err:  # show, don't crash the app
                     st.error(f"Run failed: {err}")
-        if st.button("Re-scan (no download)", use_container_width=True):
+        if st.button("Re-scan (no download)", width="stretch"):
             from swing_agent.pipeline import daily
 
             with st.spinner("Scanning…"):
@@ -226,7 +226,7 @@ def page_today() -> None:
             "symbol": "Symbol", "buy_zone_low": "Zone from", "buy_zone_high": "Zone to", "stop": "Stop",
             "target": "Target", "qty": "Qty", "risk_amount": "Risk", "rr": "R:R", "score": "Score",
             "est_costs": "Costs", "status_note": "Note"})
-        st.dataframe(view, hide_index=True, use_container_width=True)
+        st.dataframe(view, hide_index=True, width="stretch")
         for r in part.itertuples():
             with st.expander(f"{r.symbol} · {r.name or ''} · why and warnings"):
                 if isinstance(r.explanation, str) and r.explanation:
@@ -277,7 +277,7 @@ def page_positions() -> None:
                          "R": None if s.r_now is None else round(s.r_now, 2), "stop": s.stop, "target": s.target,
                          "days held": s.days_held, "status": s.action})
         df = money_cols(pd.DataFrame(rows), ["entry", "last", "P&L", "stop", "target"])
-        st.dataframe(df, hide_index=True, use_container_width=True)
+        st.dataframe(df, hide_index=True, width="stretch")
         for s, pos in statuses:
             if s.alert:
                 (st.error if s.action in EXIT_NOW else st.warning)(
@@ -313,7 +313,7 @@ def page_positions() -> None:
             st.caption("No trades logged yet.")
         else:
             st.dataframe(trades.drop(columns=["stop_initial"], errors="ignore"), hide_index=True,
-                         use_container_width=True)
+                         width="stretch")
             tid = st.selectbox("Delete trade id", trades["id"].tolist(), key="del_trade")
             if st.button("Delete this trade", type="secondary"):
                 db.delete_trade(c, int(tid))
@@ -354,7 +354,7 @@ def price_chart(f: pd.DataFrame, levels: list[tuple[str, float | None, str]]) ->
     fig.update_yaxes(title_text="Vol", row=2, col=1)
     fig.update_yaxes(title_text="RSI", range=[0, 100], row=3, col=1)
     fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
-    st.plotly_chart(chart_layout(fig, 720), use_container_width=True)
+    st.plotly_chart(chart_layout(fig, 720), width="stretch")
 
 
 def page_analyze() -> None:
@@ -375,7 +375,7 @@ def page_analyze() -> None:
                                  help=f"Leave at 0 to use your saved capital ({inr(cfg.account.capital, 0)}). "
                                       "This only changes this analysis, not your saved capital.")
         c3.markdown("<div style='height:1.9rem'></div>", unsafe_allow_html=True)
-        if c3.form_submit_button("Analyze", use_container_width=True) and text.strip():
+        if c3.form_submit_button("Analyze", width="stretch") and text.strip():
             st.session_state["an_sym"] = text.strip()
             st.session_state["an_cap"] = whatif
             st.session_state["an_exch"] = exch
@@ -403,7 +403,7 @@ def page_analyze() -> None:
         failed = [c.rule for c in a.checks if not c.passed]
         st.warning("❌ **No buy setup today by the rules.** Failing: " + ", ".join(failed) + ".")
     st.dataframe(pd.DataFrame([{"": "✅" if c.passed else "❌", "Rule": c.rule, "Details": c.detail}
-                               for c in a.checks]), hide_index=True, use_container_width=True)
+                               for c in a.checks]), hide_index=True, width="stretch")
 
     p = a.plan
     if p is not None:
@@ -531,7 +531,7 @@ def page_backtest() -> None:
 
     table = pd.DataFrame({n: [fmt_metric(k, periods[n].get(k)) for k, _ in METRIC_LABELS] for n in periods},
                          index=[label for _, label in METRIC_LABELS])
-    st.dataframe(table, use_container_width=True, height=(len(table) + 1) * 35 + 3)
+    st.dataframe(table, width="stretch", height=(len(table) + 1) * 35 + 3)
 
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=eq.index, y=eq["equity"], name="Strategy", line=dict(color=SERIES[0], width=2)))
@@ -541,7 +541,7 @@ def page_backtest() -> None:
                   annotation_text="out-of-sample →", annotation_position="top right")
     fig.update_yaxes(title_text="Equity (₹)")
     st.subheader("Equity vs Nifty")
-    st.plotly_chart(chart_layout(fig, 380), use_container_width=True)
+    st.plotly_chart(chart_layout(fig, 380), width="stretch")
 
     c1, c2 = st.columns(2)
     dd = drawdown(eq["equity"])
@@ -549,7 +549,7 @@ def page_backtest() -> None:
                                line=dict(color=SERIES[0], width=1.5)))
     fdd.update_yaxes(title_text="Drawdown %")
     c1.subheader("Drawdown")
-    c1.plotly_chart(chart_layout(fdd, 300), use_container_width=True)
+    c1.plotly_chart(chart_layout(fdd, 300), width="stretch")
     if len(tr):
         fr = go.Figure(go.Histogram(x=tr["r_multiple"], xbins=dict(size=0.25), name="Trades",
                                     marker_color=SERIES[0]))
@@ -558,15 +558,15 @@ def page_backtest() -> None:
         fr.update_xaxes(title_text="R multiple per trade")
         fr.update_yaxes(title_text="Trades")
         c2.subheader("R-multiple distribution")
-        c2.plotly_chart(chart_layout(fr, 300), use_container_width=True)
+        c2.plotly_chart(chart_layout(fr, 300), width="stretch")
 
     st.subheader("Yearly returns")
     yr = yearly_returns(eq).round(1)
     st.dataframe(yr.rename(columns={"strategy_pct": "strategy %", "nifty_pct": "Nifty %",
                                     "trades_open_days_pct": "days with positions %"}),
-                 hide_index=True, use_container_width=True)
+                 hide_index=True, width="stretch")
     st.subheader(f"Trades ({len(tr)})")
-    st.dataframe(tr.round(2), hide_index=True, use_container_width=True)
+    st.dataframe(tr.round(2), hide_index=True, width="stretch")
     st.subheader("Read this before trusting the numbers")
     for n in HONESTY_NOTES + ["Results-date filters are ignored in backtests (no free history of results dates)."]:
         st.markdown(f"- {n}")
@@ -597,7 +597,7 @@ def page_journal() -> None:
     m[4].metric("Profit factor", "∞" if s["profit_factor"] == float("inf") else f"{s['profit_factor']:.2f}")
     view = money_cols(df.rename(columns={"bars_held": "days held"}), ["entry", "exit", "charges", "pnl"])
     view["r_multiple"] = df["r_multiple"].round(2)
-    st.dataframe(view, hide_index=True, use_container_width=True)
+    st.dataframe(view, hide_index=True, width="stretch")
 
 
 def page_events() -> None:
@@ -607,7 +607,7 @@ def page_events() -> None:
                "The scanner skips stocks with results within "
                f"{cfg.entry.avoid_results_within_days} trading days.")
     ev = get_events(c, start=date.today() - pd.Timedelta(days=30))
-    st.dataframe(ev, hide_index=True, use_container_width=True)
+    st.dataframe(ev, hide_index=True, width="stretch")
     with st.form("add_event", clear_on_submit=True):
         c1, c2, c3, c4 = st.columns([1, 1, 1, 2])
         d = c1.date_input("Date", value=date.today())
@@ -649,7 +649,7 @@ def page_settings() -> None:
         c1, c2 = st.columns([3, 1])
         amount = c1.number_input("Starting capital (₹)", min_value=1.0, value=float(cfg.account.capital),
                                  step=1000.0, format="%.0f", help="Any amount above ₹0.")
-        if c2.form_submit_button("Save", use_container_width=True):
+        if c2.form_submit_button("Save", width="stretch"):
             try:
                 new = set_capital(amount)
                 st.success(f"Saved. Capital is now {inr(new.account.capital, 0)}. New sizes apply from the next "
