@@ -444,7 +444,7 @@ def page_analyze() -> None:
             add_to_watchlist(conn(), cfg, a.symbol, a.name, a.sector)
             st.success(f"Added. The daily scan will include {a.symbol} from the next run.")
     if a.frame is not None:
-        f = a.frame[a.frame.index >= a.frame.index[-1] - pd.DateOffset(months=12)]
+        f = a.frame[a.frame.index >= a.frame.index[-1] - pd.DateOffset(years=5)]
         levels = [] if p is None or p.stop is None else [
             ("Entry" if p.kind == "HYPOTHETICAL" else "Buy zone top", p.buy_zone[1] if p.buy_zone else p.entry, MUTED),
             ("Stop", p.stop, CRITICAL), ("Target", p.target, GOOD)]
