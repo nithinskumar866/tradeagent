@@ -7,7 +7,10 @@ clear, human-readable message (``ConfigError``) on bad values.
 from __future__ import annotations
 
 from datetime import date
+import math
 import os
+import re
+import tempfile
 from pathlib import Path
 from typing import Literal
 
@@ -28,7 +31,7 @@ class _Section(BaseModel):
 
 
 class AccountCfg(_Section):
-    capital: float = Field(gt=0)
+    capital: float = Field(gt=0, allow_inf_nan=False)
     risk_per_trade_pct: float = Field(gt=0, le=10)
     max_open_positions: int = Field(ge=1)
     max_position_pct: float = Field(gt=0, le=100)
@@ -126,7 +129,7 @@ class CostsCfg(_Section):
 class BacktestCfg(_Section):
     start_date: date
     in_sample_end: date
-    initial_capital: float = Field(gt=0)
+    initial_capital: float = Field(gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _dates(self) -> "BacktestCfg":
@@ -200,20 +203,89 @@ def load_config(path: str | Path | None = None) -> Config:
     return parse_config(raw)
 
 
+_TOP_LEVEL_ACCOUNT = re.compile(r"^account[ \t]*:[ \t]*(#.*)?$")
+_CAPITAL_KEY = re.compile(r"^[ \t]+capital[ \t]*:[ \t]*")
+
+
+def _find_capital_value(text: str) -> tuple[int, int] | None:
+    """Return the (start, end) offsets of the ``account.capital`` scalar in ``text``.
+
+    Line-by-line scan (linear time): find the top-level ``account:`` line, then the first indented
+    ``capital:`` line inside that block. The span covers the whole value token (quoted or plain,
+    any numeric form) but not a trailing ``# comment`` or the line ending.
+    """
+    pos = 0
+    in_account = False
+    for line in text.split("\n"):
+        body = line[:-1] if line.endswith("\r") else line
+        if not in_account:
+            if _TOP_LEVEL_ACCOUNT.match(body):
+                in_account = True
+        elif body.strip() and not body.lstrip().startswith("#") and body[0] not in " \t":
+            return None  # left the account block without finding capital
+        else:
+            m = _CAPITAL_KEY.match(body)
+            if m:
+                rest = body[m.end():]
+                if rest[:1] in ("'", '"'):
+                    close = rest.find(rest[0], 1)
+                    if close < 0:
+                        return None
+                    end = close + 1
+                else:
+                    comment = re.search(r"(^|[ \t])#", rest)
+                    end = len(rest[: comment.start() if comment else len(rest)].rstrip())
+                if end == 0:
+                    return None
+                start = pos + m.end()
+                return start, start + end
+        pos += len(line) + 1
+    return None
+
+
 def set_capital(amount: float, path: str | Path | None = None) -> Config:
     """Change ``account.capital`` in config.yaml, keeping the file's comments and layout.
 
-    Validates the new value (and the whole file) before saving; raises ConfigError if invalid.
+    Works on the raw text, so it can also repair a file whose current capital is invalid.
+    Validates the new value (and the whole resulting file) before saving and writes atomically;
+    raises ConfigError if anything is invalid (the file on disk is then left untouched).
     """
-    import re
+    try:
+        value_f = float(amount)
+    except (TypeError, ValueError):
+        raise ConfigError(f"Capital must be a number (got {amount!r}).") from None
+    if not math.isfinite(value_f):
+        raise ConfigError(f"Capital must be a finite number (got {amount!r}).")
+    if value_f <= 0:
+        raise ConfigError(f"Invalid config.yaml:\n  - account.capital: must be greater than 0 (got {value_f:g})")
 
     cfg_path = Path(path) if path else DEFAULT_CONFIG_PATH
-    text = cfg_path.read_text(encoding="utf-8")
-    m = re.search(r"(?ms)^account:\s*\n(?:[ \t]+.*\n)*?([ \t]+capital:[ \t]*)([0-9_.]+)", text)
-    if not m:
+    if not cfg_path.exists():
+        raise ConfigError(f"Config file not found: {cfg_path}")
+    raw_bytes = cfg_path.read_bytes()
+    text = raw_bytes.decode("utf-8")
+    span = _find_capital_value(text)
+    if span is None:
         raise ConfigError("Couldn't find account.capital in config.yaml; edit it by hand.")
-    value = int(amount) if float(amount).is_integer() else float(amount)
-    new_text = text[: m.start(2)] + str(value) + text[m.end(2):]
-    parsed = parse_config(yaml.safe_load(new_text))  # raises ConfigError on a bad value
-    cfg_path.write_text(new_text, encoding="utf-8")
+    value = int(value_f) if value_f.is_integer() else value_f
+    new_text = text[: span[0]] + repr(value) + text[span[1]:]
+    try:
+        raw = yaml.safe_load(new_text)
+    except yaml.YAMLError as err:
+        raise ConfigError(f"config.yaml would not be valid YAML after the change: {err}") from None
+    if not isinstance(raw, dict):
+        raise ConfigError("config.yaml must contain a mapping of sections (account, universe, ...).")
+    parsed = parse_config(raw)  # raises ConfigError on a bad value; nothing written yet
+
+    fd, tmp_name = tempfile.mkstemp(prefix=cfg_path.name + ".", suffix=".tmp", dir=str(cfg_path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(new_text.encode("utf-8"))
+        os.replace(tmp_name, cfg_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return parsed

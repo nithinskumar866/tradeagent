@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import sys
 from pathlib import Path
 
@@ -175,9 +176,11 @@ def cmd_trade(args, cfg) -> int:
             print(m)
         return 0
     elif args.action == "delete":
-        ok = db.delete_trade(conn, args.trade_id)
-        print(f"Deleted trade #{args.trade_id}." if ok else f"No trade #{args.trade_id}.")
-        return 0 if ok else 1
+        from swing_agent.trading import delete_trade
+
+        for m in delete_trade(conn, cfg, args.trade_id):   # refuses if later sales depend on it
+            print(m)
+        return 0
     else:  # list
         trades = db.get_trades(conn)
         pf = build_portfolio(trades, cfg.account.capital)
@@ -186,12 +189,14 @@ def cmd_trade(args, cfg) -> int:
             print("No trades logged yet.")
         else:
             view = trades[cols].copy()
+            import pandas as pd
+
             for c in ("price", "stop", "target", "fees"):
-                view[c] = view[c].map(lambda x: "" if x != x else f"{x:,.2f}")
-            view["signal_id"] = view["signal_id"].map(lambda x: "" if x != x else int(x))
+                view[c] = view[c].map(lambda x: "" if pd.isna(x) else f"{float(x):,.2f}")
+            view["signal_id"] = view["signal_id"].map(lambda x: "" if pd.isna(x) else int(x))
             print(view.to_string(index=False))
-        print(f"\nOpen positions: {len(pf.positions)}   Capital {inr(pf.capital, 0)}   "
-              f"Cash {inr(pf.available_cash, 0)}   Realised P&L {inr(pf.realised_pnl, 0)}")
+        print(f"\nOpen positions: {len(pf.positions)}   Total capital {inr(pf.capital, 0)}   "
+              f"Cash in hand {inr(pf.available_cash, 0)}   Realised P&L {inr(pf.realised_pnl, 0)}")
         for p in pf.positions.values():
             print(f"  {p.symbol}: {p.qty} @ {inr(p.avg_entry)}  stop {inr(p.stop)}  target {inr(p.target)}")
         return 0
@@ -250,17 +255,21 @@ def cmd_capital(args, cfg) -> int:
     from swing_agent.config import set_capital
     from swing_agent.fmt import inr
     from swing_agent.portfolio import build_portfolio
+    from swing_agent.trading import cash_to_starting_capital
 
     if args.amount is not None:
-        cfg = set_capital(args.amount, args.config)
-        print(f"Starting capital set to {inr(cfg.account.capital, 0)} in config.yaml.")
+        if not math.isfinite(args.amount) or args.amount < 0:
+            raise ConfigError(f"Cash in hand must be a finite number, ₹0 or more (got {args.amount:g}).")
+        cfg = set_capital(cash_to_starting_capital(db.connect(), args.amount), args.config)
+        print(f"Cash in hand set to {inr(args.amount, 0)}.")
     pf = build_portfolio(db.get_trades(db.connect()), cfg.account.capital)
     a = cfg.account
-    print(f"Starting capital {inr(a.capital, 0)} + realised P&L {inr(pf.realised_pnl, 0)} "
-          f"= capital {inr(pf.capital, 0)}")
-    print(f"Invested {inr(pf.invested, 0)} · available cash {inr(pf.available_cash, 0)}")
+    mult = cfg.market_filter.caution_risk_multiplier
+    print(f"Cash in hand {inr(pf.available_cash, 0)} + invested {inr(pf.invested, 0)} "
+          f"= total capital {inr(pf.capital, 0)}")
     print(f"Per trade: risk up to {inr(pf.capital * a.risk_per_trade_pct / 100, 0)} "
-          f"({a.risk_per_trade_pct:g}%; half in a CAUTION market), max {inr(pf.capital * a.max_position_pct / 100, 0)} "
+          f"({a.risk_per_trade_pct:g}%; × {mult:g} in a CAUTION market), "
+          f"max {inr(pf.capital * a.max_position_pct / 100, 0)} "
           f"in one stock ({a.max_position_pct:g}%), up to {a.max_open_positions} positions.")
     return 0
 
@@ -350,8 +359,10 @@ def cmd_events(args, cfg) -> int:
     elif args.action == "delete":
         print(f"Deleted event #{args.id}." if delete_event(conn, args.id) else f"No event #{args.id}.")
     elif args.action == "sync":
-        added, problems = sync_events_csv(conn, cfg.resolve(cfg.data.events_file))
-        print(f"Synced {added} event(s) from {cfg.data.events_file}.")
+        res = sync_events_csv(conn, cfg.resolve(cfg.data.events_file))
+        added, problems = res
+        print(f"Synced {added} event(s) from {cfg.data.events_file}."
+              + (f" Skipped {res.duplicates} duplicate(s)." if getattr(res, "duplicates", 0) else ""))
         for p in problems:
             print("  " + p)
     elif args.action == "fetch":
@@ -408,7 +419,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("scan-all", help="Scan every stock listed on NSE (not just the watchlist)")
     s.add_argument("--capital", type=float, metavar="RUPEES",
-                   help="What-if: size as if your capital were this amount, all of it free")
+                   help="What-if: size as if your cash in hand were this amount")
     s.add_argument("--no-download", action="store_true", help="Use saved prices only (offline)")
     s.add_argument("--refresh-list", action="store_true", help="Download the latest NSE stock list first")
     s.set_defaults(func=cmd_scan_all)
@@ -446,8 +457,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Parameter grid, e.g. --sweep target_r=1.5,2,2.5 rsi_dip_max=45,50,55")
     s.set_defaults(func=cmd_backtest)
 
-    s = sub.add_parser("capital", help="Show or set your trading capital (used for all position sizes)")
-    s.add_argument("amount", nargs="?", type=float, help="New starting capital in ₹, e.g. 250000")
+    s = sub.add_parser("capital", help="Show or set your cash in hand (used for all position sizes)")
+    s.add_argument("amount", nargs="?", type=float, help="Cash in hand in ₹ (money not in any open position), e.g. 1000")
     s.set_defaults(func=cmd_capital)
 
     s = sub.add_parser("analyze", help="Analyse any NSE stock: rule checklist, plan, target date")
@@ -457,7 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-download", action="store_true", help="Use stored prices only (offline)")
     s.add_argument("--add", action="store_true", help="Also add it to the watchlist for the daily scan")
     s.add_argument("--capital", type=float, metavar="RUPEES",
-                   help="What-if: size the plan as if your capital were this amount (saved capital unchanged)")
+                   help="What-if: size the plan as if your cash in hand were this amount (saved value unchanged)")
     s.set_defaults(func=cmd_analyze)
 
     s = sub.add_parser("dashboard", help="Launch the Streamlit dashboard")
@@ -498,7 +509,13 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     setup_logging(console_level=logging.INFO if args.verbose else logging.ERROR)
     try:
-        cfg = load_config(args.config)
+        try:
+            cfg = load_config(args.config)
+        except ConfigError:
+            # `capital <amount>` edits the raw file, so it can repair an invalid capital value.
+            if args.command != "capital" or args.amount is None:
+                raise
+            cfg = None
         return args.func(args, cfg)
     except (ConfigError, WatchlistError, DatabaseError, NoDataError, TradeError, PortfolioError, EventError) as err:
         print(f"Error: {err}", file=sys.stderr)

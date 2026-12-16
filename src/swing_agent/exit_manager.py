@@ -153,6 +153,11 @@ def check_position(
                   "Set one with `swing.py trade move-stop`.")
         return PositionStatus(**base, **status, action="DATA", alert=a, notes=notes)
 
+    if bars.index[-1] <= pd.Timestamp(pos.entry_date):
+        # No full trading day after the buy yet: the latest bar's high/low may be from before the fill.
+        notes.append("No trading day since the buy yet; exits are checked from the next close.")
+        return PositionStatus(**base, **status, action=HOLD, alert=None, notes=notes)
+
     rc = check_results(results_dates, status["last_date"])
     action = exit_rule(
         low=float(bar["low"]), high=float(bar["high"]), close=close, ema_exit=float(bar["ema_exit"]),

@@ -4,7 +4,7 @@
     qty = floor(risk_amount / (entry − stop))
     qty = min(qty, floor(capital × max_position_pct/100 / entry))
     qty = min(qty, floor(available_cash / entry))
-    qty < 1 → reject ("position too small for this capital")
+    qty < 1 → reject ("not enough free cash" if only cash stops it, else "position too small")
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from .costs import round_trip_costs
 from .scanner import Signal
 
 TOO_SMALL = "position too small for this capital"
+NO_CASH = "not enough free cash for one share"
 
 
 @dataclass
@@ -58,7 +59,9 @@ def position_size(
     if by_cash < qty:
         qty, capped = by_cash, "cash"
     if qty < 1:
-        return SizeResult(0, 0.0, budget, capped, TOO_SMALL)
+        # Say "cash" only when cash is what stopped it: the other limits alone would allow a share.
+        reason = NO_CASH if capped == "cash" and min(math.floor(budget / per_share), max_pos) >= 1 else TOO_SMALL
+        return SizeResult(0, 0.0, budget, capped, reason)
     return SizeResult(qty, qty * per_share, budget, capped, None)
 
 

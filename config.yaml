@@ -1,5 +1,5 @@
 account:
-  capital: 10000            # INR
+  capital: 6412.41            # INR starting capital, worked out from your cash in hand: set cash on Settings or with `swing.py capital <cash>`
   risk_per_trade_pct: 10     # % of capital risked per trade (10 = off in practice: stops are at most max_stop_pct 8% away)
   max_open_positions: 5
   max_position_pct: 100      # max % of capital in one stock (100 = no limit)

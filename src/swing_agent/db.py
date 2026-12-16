@@ -278,10 +278,22 @@ def update_stop(conn: sqlite3.Connection, trade_ids: list[int], new_stop: float)
 # ---------------------------------------------------------------- runs, signals, alerts
 
 def latest_signal(conn: sqlite3.Connection, symbol: str) -> sqlite3.Row | None:
-    """Most recent stored signal for a symbol."""
+    """Most recent stored signal for a symbol from a successful run.
+
+    Signals whose run is RUNNING or FAILED are ignored. Signals with no ``runs`` row at all
+    (written directly, e.g. by tests or older versions) are still accepted.
+    """
     return conn.execute(
-        "SELECT * FROM signals WHERE symbol = ? ORDER BY run_date DESC, id DESC LIMIT 1", (symbol,)
+        "SELECT s.* FROM signals s LEFT JOIN runs r ON r.run_date = s.run_date "
+        "WHERE s.symbol = ? AND (r.run_date IS NULL OR r.status = 'OK') "
+        "ORDER BY s.run_date DESC, s.id DESC LIMIT 1", (symbol,)
     ).fetchone()
+
+
+def latest_ok_run_date(conn: sqlite3.Connection) -> str | None:
+    """Run date (YYYY-MM-DD) of the latest successful run, or None if there is none."""
+    row = conn.execute("SELECT MAX(run_date) FROM runs WHERE status = 'OK'").fetchone()
+    return row[0] if row and row[0] else None
 
 
 def previous_run_regime(conn: sqlite3.Connection, before: str) -> str | None:
@@ -294,12 +306,16 @@ def previous_run_regime(conn: sqlite3.Connection, before: str) -> str | None:
 
 
 def start_run(conn: sqlite3.Connection, run_date: str, started_at: str) -> None:
-    """Create or reset the runs row for ``run_date``."""
+    """Create or reset the runs row for ``run_date``.
+
+    A row that already finished OK is left untouched, so a re-run that later fails does not
+    hide that day's good result; a successful re-run overwrites it in ``finish_run``.
+    """
     with transaction(conn):
         conn.execute(
             "INSERT INTO runs(run_date, started_at, status) VALUES (?, ?, 'RUNNING') "
             "ON CONFLICT(run_date) DO UPDATE SET started_at=excluded.started_at, status='RUNNING', "
-            "finished_at=NULL, notes=NULL",
+            "finished_at=NULL, notes=NULL WHERE runs.status IS NOT 'OK'",
             (run_date, started_at),
         )
 
@@ -312,6 +328,23 @@ def finish_run(conn: sqlite3.Connection, run_date: str, finished_at: str, status
             "UPDATE runs SET finished_at=?, status=?, data_last_date=?, regime=?, notes=? WHERE run_date=?",
             (finished_at, status, data_last_date, regime, notes, run_date),
         )
+
+
+def fail_run(conn: sqlite3.Connection, run_date: str, finished_at: str, error: str) -> None:
+    """Record a failed run. If ``run_date`` already has a successful result, keep it (status
+    stays OK) and only note the failed re-run; otherwise mark the run FAILED."""
+    with transaction(conn):
+        row = conn.execute("SELECT status FROM runs WHERE run_date = ?", (run_date,)).fetchone()
+        if row is not None and row[0] == "OK":
+            conn.execute("UPDATE runs SET notes=? WHERE run_date=?",
+                         (f"re-run failed at {finished_at}: {error}"[:500], run_date))
+        else:
+            conn.execute(
+                "INSERT INTO runs(run_date, started_at, finished_at, status, data_last_date, notes) "
+                "VALUES (?, ?, ?, 'FAILED', ?, ?) ON CONFLICT(run_date) DO UPDATE SET "
+                "finished_at=excluded.finished_at, status='FAILED', notes=excluded.notes",
+                (run_date, finished_at, finished_at, run_date, error[:500]),
+            )
 
 
 def replace_run_outputs(conn: sqlite3.Connection, run_date: str,

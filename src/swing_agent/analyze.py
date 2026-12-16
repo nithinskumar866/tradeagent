@@ -24,9 +24,9 @@ from .events import check_results, refresh_earnings, results_dates_by_symbol
 from .fmt import inr
 from .indicators import add_all_indicators
 from .market_filter import RegimeState, compute_regime_series, regime_at
-from .portfolio import build_portfolio
+from .portfolio import PortfolioError, build_portfolio
 from .risk import position_size, sizing_steps
-from .scanner import Signal, evaluate_row, plan_trade, setup_frame
+from .scanner import Signal, evaluate_row, plan_trade, rank_and_select, setup_frame
 
 log = logging.getLogger(__name__)
 
@@ -180,6 +180,12 @@ class Analysis:
     warnings: list[str] = field(default_factory=list)
     frame: pd.DataFrame | None = None
     sizing: str = ""
+    buy_block: str = ""          # why the daily scan would not buy it now (held, no slot, sector limit)
+
+    @property
+    def can_buy(self) -> bool:
+        """A buy setup that the daily scan would also mark TAKE."""
+        return self.is_setup and not self.buy_block and self.plan is not None and self.plan.qty > 0
 
 
 EXCHANGES = ("NSE", "BSE")
@@ -234,6 +240,37 @@ def _ensure_prices(conn: sqlite3.Connection, cfg: Config, sym: str, allow_downlo
     return True
 
 
+# Yahoo's sector names → the NSE industry names used in the watchlist, so max_per_sector groups them.
+_YAHOO_TO_NSE = {
+    "Financial Services": "Financial Services", "Healthcare": "Healthcare",
+    "Technology": "Information Technology", "Consumer Defensive": "Fast Moving Consumer Goods",
+    "Energy": "Oil Gas & Consumable Fuels", "Utilities": "Power", "Real Estate": "Realty",
+    "Communication Services": "Telecommunication", "Industrials": "Capital Goods",
+}
+_INDUSTRY_TO_NSE = [  # checked in order against Yahoo's (more specific) industry
+    (("steel", "aluminum", "copper", "metal", "mining", "gold", "silver", "zinc"), "Metals & Mining"),
+    (("chemical",), "Chemicals"),
+    (("building materials", "cement"), "Construction Materials"),
+    (("auto",), "Automobile and Auto Components"),
+    (("oil", "gas", "coal"), "Oil Gas & Consumable Fuels"),
+    (("bank", "insurance", "capital markets", "credit", "asset management"), "Financial Services"),
+    (("software", "information technology"), "Information Technology"),
+    (("drug", "pharma", "medical", "diagnostic", "biotech"), "Healthcare"),
+    (("textile", "apparel"), "Textiles"),
+    (("furnishing", "appliance", "electronic"), "Consumer Durables"),
+    (("engineering", "construction"), "Construction"),
+]
+
+
+def nse_sector(sector: str | None, industry: str | None = None) -> str:
+    """Best NSE-style sector name for Yahoo's sector/industry; "Unknown" if nothing fits."""
+    ind = (industry or "").lower()
+    for words, name in _INDUSTRY_TO_NSE:
+        if any(w in ind for w in words):
+            return name
+    return _YAHOO_TO_NSE.get(sector or "", sector or "Unknown")
+
+
 def _remember_symbol(conn: sqlite3.Connection, sym: str, source) -> None:
     """Store name/sector for a symbol outside the watchlist (inactive, so the daily scan skips it)."""
     if conn.execute("SELECT 1 FROM symbols WHERE symbol=?", (sym,)).fetchone():
@@ -247,7 +284,7 @@ def _remember_symbol(conn: sqlite3.Connection, sym: str, source) -> None:
 
             info = yf.Ticker(to_yf_symbol(sym)).info or {}
             name = info.get("longName") or info.get("shortName") or sym
-            sector = info.get("sector") or "Unknown"
+            sector = nse_sector(info.get("sector"), info.get("industry"))
         except Exception as err:  # noqa: BLE001
             log.info("No company info for %s: %s", sym, err)
     conn.execute("INSERT OR IGNORE INTO symbols(symbol, name, sector, active) VALUES (?, ?, ?, 0)",
@@ -303,11 +340,11 @@ def analyze_symbol(
 ) -> Analysis:
     """Run the full rule checklist and plan for one symbol on the latest trading day.
 
-    ``capital_override`` sizes the plan as if your capital were that amount ("what if"), without
-    changing the saved capital. Money already in your open positions still reduces the cash.
+    ``capital_override`` sizes the plan as if your cash in hand were that amount ("what if"),
+    without changing the saved value. Your open positions stay invested on top of it.
     """
     if capital_override is not None and capital_override <= 0:
-        raise AnalyzeError("The what-if capital must be more than ₹0.")
+        raise AnalyzeError("The what-if cash in hand must be more than ₹0.")
     sym = clean_symbol(symbol, exchange)
     index = db.get_prices(conn, cfg.data.index_symbol)
     if index.empty:
@@ -337,11 +374,15 @@ def analyze_symbol(
                        f"blocks within {cfg.entry.avoid_results_within_days})")
 
     checks = _checks(row, cfg, regime, results_txt, results_ok)
-    pf = build_portfolio(db.get_trades(conn), cfg.account.capital)
+    try:
+        pf = build_portfolio(db.get_trades(conn), cfg.account.capital)
+    except PortfolioError as err:
+        raise AnalyzeError(f"Your trade log is inconsistent ({err}). Fix it on the My positions page "
+                           "(Trade log) first.") from err
     capital, cash = pf.capital, pf.available_cash
     if capital_override is not None:
-        capital = float(capital_override)
-        cash = capital   # what-if = "if I had this much to trade with", all of it free
+        cash = float(capital_override)   # what-if = "if I had this much cash in hand"
+        capital = cash + pf.invested
     hist = target_history(reports_dir)
     warnings: list[str] = []
     if asof < index.index[-1].date():
@@ -382,20 +423,33 @@ def analyze_symbol(
     if sym in pf.positions:
         p = pf.positions[sym]
         held = f"You hold {p.qty} @ {inr(p.avg_entry)} (stop {inr(p.stop)}, target {inr(p.target)})."
+
+    # The same portfolio rules as the daily scan: already held, free position slots, sector limit.
+    buy_block = ""
+    if is_setup:
+        sectors = dict(zip(meta.index, meta["sector"].astype(str)))
+        others = {s: n for s, n in pf.sector_counts(sectors).items()}
+        rank_and_select([sig], regime.max_positions, set(pf.positions), others, cfg.account.max_per_sector)
+        if sig.status != "TAKE":
+            buy_block = sig.status_note
+            warnings.append(f"The daily scan would mark this WATCH, not TAKE: {buy_block}.")
+    elif held and plan is not None and plan.qty:
+        warnings.append("You already hold this stock; the quantity above doesn't count what you hold.")
     if plan is not None and plan.est_costs and plan.qty and plan.est_costs >= plan.risk_amount:
         warnings.append(f"Charges (~{inr(plan.est_costs)} round trip) are as big as or bigger than the "
                         f"{inr(plan.risk_amount)} at risk: at this capital the trade can't pay off sensibly.")
     a = cfg.account
-    limits = (f"(available cash {inr(cash, 0)}): risk up to {inr(capital * a.risk_per_trade_pct / 100 * mult, 0)} "
+    limits = (f"(cash in hand {inr(cash, 0)}, total capital {inr(capital, 0)}): risk up to {inr(capital * a.risk_per_trade_pct / 100 * mult, 0)} "
               f"per trade, max {inr(capital * a.max_position_pct / 100, 0)} in one stock.")
     if capital_override is not None:
-        sizing = (f"WHAT-IF: sized as if you had {inr(capital, 0)} to trade with, all of it free {limits} "
-                  f"Your saved capital ({inr(pf.capital, 0)}) is unchanged.")
+        sizing = (f"WHAT-IF: sized as if you had {inr(cash, 0)} cash in hand {limits} "
+                  f"Your saved cash in hand ({inr(pf.available_cash, 0)}) is unchanged.")
     else:
-        sizing = (f"Sized for your capital {inr(capital, 0)} {limits} "
+        sizing = (f"Sized from your cash in hand {limits} "
                   "Change it with `python swing.py capital <amount>` or on the dashboard's Settings page.")
     return Analysis(sym, name, sector, asof, float(row["close"]), regime, checks, is_setup, plan,
-                    sig if is_setup else None, in_wl, downloaded, held, rc_text(rc), warnings, frame, sizing)
+                    sig if is_setup else None, in_wl, downloaded, held, rc_text(rc), warnings, frame, sizing,
+                    buy_block)
 
 
 def rc_text(rc) -> str:

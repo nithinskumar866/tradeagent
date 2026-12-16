@@ -56,7 +56,17 @@ def test_overselling_is_an_error():
 
 # ---------------------------------------------------------------- trade logging (DB)
 
+def _prices(conn, symbol="AAA", close=110.0, start="2024-01-01", days=5):
+    """A few daily bars so the symbol counts as known (buys need price data)."""
+    idx = pd.bdate_range(start, periods=days)
+    df = pd.DataFrame({"date": idx, "open": close, "high": close * 1.01, "low": close * 0.99,
+                       "close": close, "volume": 1000})
+    db.upsert_prices(conn, symbol, df)
+
+
 def _signal(conn, symbol="AAA", stop=95.0, target=115.0):
+    conn.execute("INSERT OR REPLACE INTO runs(run_date, status) VALUES ('2024-01-01', 'OK')")
+    conn.commit()
     return db.replace_run_outputs(conn, "2024-01-01", [{
         "symbol": symbol, "setup": "X", "signal_close": 100, "buy_zone_low": 100, "buy_zone_high": 101,
         "stop": stop, "target": target, "qty": 10, "risk_amount": 50, "rr": 2, "score": 1,
@@ -66,6 +76,7 @@ def _signal(conn, symbol="AAA", stop=95.0, target=115.0):
 
 def test_log_buy_takes_stop_from_signal_and_rebases_target(conn, cfg):
     sid = _signal(conn)
+    _prices(conn)
     res = log_buy(conn, cfg, "aaa", 102.0, 10, date(2024, 1, 2))
     row = db.get_trades(conn).iloc[0]
     assert row["symbol"] == "AAA" and row["signal_id"] == sid
@@ -76,6 +87,7 @@ def test_log_buy_takes_stop_from_signal_and_rebases_target(conn, cfg):
 
 
 def test_log_buy_needs_a_stop(conn, cfg):
+    _prices(conn, "ZZZ")
     with pytest.raises(TradeError, match="--stop"):
         log_buy(conn, cfg, "ZZZ", 100.0, 1)
     with pytest.raises(TradeError, match="below"):
@@ -83,6 +95,7 @@ def test_log_buy_needs_a_stop(conn, cfg):
 
 
 def test_sell_checks_holding_and_move_stop_keeps_r(conn, cfg):
+    _prices(conn)
     log_buy(conn, cfg, "AAA", 100.0, 10, date(2024, 1, 2), stop=95.0, fees=0)
     with pytest.raises(TradeError, match="hold 10"):
         log_sell(conn, cfg, "AAA", 105.0, 11, date(2024, 1, 3))

@@ -1,6 +1,7 @@
 """Orchestrates the daily routine.
 
-``scan``: load prices → indicators → regime → signals → sizing → exit checks (no writes).
+``scan``: load prices → indicators → regime → signals → sizing → exit checks (no writes, except
+mirroring ``events.csv`` into the events table).
 ``run``:  update data first, then the same, then save signals/alerts/report (idempotent per day).
 """
 
@@ -186,9 +187,10 @@ def daily(
             log.info(note)
             if "unavailable" in note:
                 event_warnings.append(note)
-    if persist:
-        _, problems = sync_events_csv(conn, cfg.resolve(cfg.data.events_file))
-        event_warnings += [f"{cfg.data.events_file} {p}" for p in problems]
+    # Always mirror events.csv into the DB (only the source='csv' rows change), so `scan`,
+    # `run` and the dashboard's Re-scan all see the same events.
+    _, problems = sync_events_csv(conn, cfg.resolve(cfg.data.events_file))
+    event_warnings += [f"{cfg.data.events_file} {p}" for p in problems]
 
     portfolio = build_portfolio(db.get_trades(conn), cfg.account.capital)
     market = load_market_data(conn, cfg, extra_symbols=list(portfolio.positions))
@@ -260,6 +262,6 @@ def daily(
         return out
     except Exception as err:
         if persist:
-            db.finish_run(conn, rd, datetime.now().isoformat(timespec="seconds"), "FAILED",
-                          rd, None, str(err)[:500])
+            # Keeps an earlier successful result for this date (status OK) if there is one.
+            db.fail_run(conn, rd, datetime.now().isoformat(timespec="seconds"), str(err)[:500])
         raise

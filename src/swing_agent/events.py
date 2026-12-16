@@ -5,14 +5,18 @@
 
 from __future__ import annotations
 
+import logging
+import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 
 import numpy as np
 import pandas as pd
 
 EVENT_TYPES = ("RESULTS", "RBI", "BUDGET", "FED", "ELECTION", "OTHER")
+
+log = logging.getLogger(__name__)
 
 
 def get_events(
@@ -41,7 +45,12 @@ def results_dates_by_symbol(conn: sqlite3.Connection) -> dict[str, list[date]]:
     df = get_events(conn, types=("RESULTS",))
     out: dict[str, list[date]] = {}
     for sym, d in zip(df["symbol"], df["date"]):
-        out.setdefault(sym, []).append(date.fromisoformat(d))
+        try:
+            day = date.fromisoformat(str(d))
+        except ValueError:  # e.g. 'NaT' stored by an older version: skip, don't crash the scan
+            log.warning("Skipping %s RESULTS event with invalid date %r.", sym, d)
+            continue
+        out.setdefault(sym, []).append(day)
     return {k: sorted(set(v)) for k, v in out.items()}
 
 
@@ -80,13 +89,64 @@ class EventError(Exception):
     """Raised for an invalid event entry."""
 
 
-def _clean_event(d, symbol: str, etype: str) -> tuple[str, str, str]:
+_ISO_RE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}")
+_DMY_RE = re.compile(r"(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{2}|\d{4})")
+
+
+def _blank(v) -> bool:
+    if v is None:
+        return True
     try:
-        day = pd.Timestamp(d).date().isoformat()
-    except Exception:
-        raise EventError(f"Bad event date {d!r}; use YYYY-MM-DD.") from None
-    sym = str(symbol).strip().upper() or "ALL"
-    t = str(etype).strip().upper()
+        if pd.isna(v):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return isinstance(v, str) and not v.strip()
+
+
+def _parse_event_date(d) -> date:
+    """Parse an event date. ISO ``YYYY-MM-DD`` as is; ``D/M/Y`` (or ``D-M-Y``, ``D.M.Y``) day-first,
+    as written in India. Raises EventError for blank or invalid dates (never returns NaT)."""
+    bad = EventError(f"Bad event date {d!r}; use YYYY-MM-DD (or DD/MM/YYYY).")
+    if _blank(d):
+        raise EventError("Missing event date; use YYYY-MM-DD (or DD/MM/YYYY).")
+    if isinstance(d, datetime):
+        return d.date()
+    if isinstance(d, date):
+        return d
+    s = str(d).strip()
+    try:
+        if _ISO_RE.fullmatch(s):
+            y, m, dd = map(int, s.split("-"))
+            return date(y, m, dd)
+        m = _DMY_RE.fullmatch(s)
+        if m:
+            dd, mm, yy = m.groups()
+            year = int(yy) + 2000 if len(yy) == 2 else int(yy)
+            return date(year, int(mm), int(dd))
+        ts = pd.Timestamp(s)  # e.g. "2026-12-05 00:00:00" or "5 Dec 2026"
+    except (ValueError, TypeError, OverflowError):
+        raise bad from None
+    if pd.isna(ts):
+        raise bad
+    return ts.date()
+
+
+def _clean_symbol(symbol) -> str:
+    """Upper-case NSE symbol; blank → ALL; Yahoo suffixes (.NS / .BO) removed."""
+    if _blank(symbol):
+        return "ALL"
+    sym = str(symbol).strip().upper()
+    for suffix in (".NS", ".BO"):
+        if sym.endswith(suffix) and len(sym) > len(suffix):
+            sym = sym[: -len(suffix)]
+    return sym or "ALL"
+
+
+def _clean_event(d, symbol: str, etype: str) -> tuple[str, str, str]:
+    day = _parse_event_date(d).isoformat()
+    sym = _clean_symbol(symbol)
+    t = "" if _blank(etype) else str(etype).strip().upper()
     if t not in EVENT_TYPES:
         raise EventError(f"Event type must be one of {', '.join(EVENT_TYPES)} (got {etype!r}).")
     return day, sym, t
@@ -112,22 +172,55 @@ def delete_event(conn: sqlite3.Connection, event_id: int) -> bool:
     return cur.rowcount > 0
 
 
-def import_events(conn: sqlite3.Connection, df: pd.DataFrame, source: str = "manual") -> tuple[int, list[str]]:
-    """Import rows with columns date,symbol,type[,note]. Returns (added, problems)."""
+class ImportResult(tuple):
+    """``(added, problems)`` (unpacks like the old 2-tuple) plus ``duplicates``: rows skipped
+    because the same (date, symbol, type) was already in the calendar."""
+
+    def __new__(cls, added: int, problems: list[str], duplicates: int = 0):
+        obj = super().__new__(cls, (added, problems))
+        obj.duplicates = duplicates
+        return obj
+
+    @property
+    def added(self) -> int:
+        return self[0]
+
+    @property
+    def problems(self) -> list[str]:
+        return self[1]
+
+    def summary(self) -> str:
+        """One line, e.g. 'Imported 3 event(s); skipped 1 duplicate(s); 2 row(s) with problems.'"""
+        msg = f"Imported {self.added} event(s)"
+        if self.duplicates:
+            msg += f"; skipped {self.duplicates} duplicate(s)"
+        if self.problems:
+            msg += f"; {len(self.problems)} row(s) with problems"
+        return msg + "."
+
+
+def import_events(conn: sqlite3.Connection, df: pd.DataFrame, source: str = "manual") -> ImportResult:
+    """Import rows with columns date,symbol,type[,note].
+
+    Returns ``(added, problems)`` with a ``.duplicates`` count. Rows with a blank or invalid
+    date/type are reported in ``problems`` and never stored.
+    """
     df = df.rename(columns={c: str(c).strip().lower() for c in df.columns})
     missing = [c for c in ("date", "symbol", "type") if c not in df.columns]
     if missing:
         raise EventError(f"Events CSV is missing columns: {missing}. Expected date,symbol,type,note.")
-    added, problems = 0, []
+    added, dupes, problems = 0, 0, []
     for i, r in enumerate(df.itertuples(index=False), start=2):
         try:
             note = getattr(r, "note", "")
-            note = "" if note is None or (isinstance(note, float) and pd.isna(note)) else str(note)
+            note = "" if _blank(note) else str(note)
             if add_event(conn, r.date, r.symbol, r.type, note, source) is not None:
                 added += 1
+            else:
+                dupes += 1
         except EventError as err:
             problems.append(f"row {i}: {err}")
-    return added, problems
+    return ImportResult(added, problems, dupes)
 
 
 # ---------------------------------------------------------------- CSV sync
@@ -135,7 +228,26 @@ def import_events(conn: sqlite3.Connection, df: pd.DataFrame, source: str = "man
 EVENTS_CSV_HEADER = "date,symbol,type,note\n"
 
 
-def sync_events_csv(conn: sqlite3.Connection, path) -> tuple[int, list[str]]:
+def purge_invalid_event_dates(conn: sqlite3.Connection) -> int:
+    """Delete events whose date is not a YYYY-MM-DD string (e.g. 'NaT' from older imports)."""
+    bad = [(i, d) for i, d in conn.execute("SELECT id, date FROM events")
+           if not isinstance(d, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d) or not _valid_iso(d)]
+    if bad:
+        conn.executemany("DELETE FROM events WHERE id = ?", [(i,) for i, _ in bad])
+        conn.commit()
+        log.warning("Removed %d event(s) with an invalid date: %s", len(bad), [d for _, d in bad][:5])
+    return len(bad)
+
+
+def _valid_iso(s: str) -> bool:
+    try:
+        date.fromisoformat(s)
+        return True
+    except ValueError:
+        return False
+
+
+def sync_events_csv(conn: sqlite3.Connection, path) -> ImportResult:
     """Make the DB's ``source='csv'`` events match ``data/events.csv`` exactly.
 
     Rows edited or removed in the CSV are updated/removed in the DB on the next sync.
@@ -153,6 +265,7 @@ def sync_events_csv(conn: sqlite3.Connection, path) -> tuple[int, list[str]]:
         df = pd.DataFrame(columns=["date", "symbol", "type", "note"])
     conn.execute("DELETE FROM events WHERE source = 'csv'")
     conn.commit()
+    purge_invalid_event_dates(conn)
     return import_events(conn, df, source="csv")
 
 

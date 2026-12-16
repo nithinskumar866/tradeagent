@@ -22,12 +22,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from swing_agent import DISCLAIMER, db  # noqa: E402
 from swing_agent.config import DEFAULT_CONFIG_PATH, PROJECT_ROOT, ConfigError, load_config  # noqa: E402
 from swing_agent.costs import round_trip_costs  # noqa: E402
-from swing_agent.events import EVENT_TYPES, EventError, add_event, delete_event, get_events, import_events  # noqa: E402
+from swing_agent.events import (EVENT_TYPES, EventError, add_event, check_results, delete_event,  # noqa: E402
+                                get_events, import_events, results_dates_by_symbol)
 from swing_agent.exit_manager import EXIT_NOW, MOVE_STOP, check_position  # noqa: E402
 from swing_agent.fmt import inr  # noqa: E402
 from swing_agent.market_filter import compute_regime_series, regime_at  # noqa: E402
 from swing_agent.portfolio import PortfolioError, build_portfolio  # noqa: E402
-from swing_agent.trading import TradeError, log_buy, log_sell, move_stop  # noqa: E402
+from swing_agent.risk import NO_CASH, TOO_SMALL, position_size  # noqa: E402
+from swing_agent.trading import TradeError, delete_trade, log_buy, log_sell, move_stop  # noqa: E402
 
 # ---------------------------------------------------------------- palette (dataviz reference instance)
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a"]           # categorical slots 1–3 (validated all-pairs)
@@ -90,6 +92,23 @@ def money_cols(df: pd.DataFrame, cols: list[str], decimals: int = 2) -> pd.DataF
     return out
 
 
+def done(*notices: tuple[str, str]) -> None:
+    """After any write: drop cached data, reset the forms, show the messages after a fresh rerun.
+
+    Rerunning matters: Streamlit draws the page top to bottom, so anything drawn above the button
+    that saved would otherwise keep showing the old numbers until the next click."""
+    st.cache_data.clear()
+    st.session_state["form_gen"] = st.session_state.get("form_gen", 0) + 1
+    st.session_state.setdefault("notices", []).extend(notices)
+    st.rerun()
+
+
+def form_gen() -> str:
+    """Changes after every save and each new day, so forms start fresh: no stale values or dates,
+    no double submits."""
+    return f"{st.session_state.get('form_gen', 0)}_{date.today():%Y%m%d}"
+
+
 # ---------------------------------------------------------------- sidebar
 
 cfg, cfg_err = get_cfg()
@@ -105,12 +124,11 @@ with st.sidebar:
             with st.spinner("Downloading prices and scanning…"):
                 try:
                     res = daily(conn(), cfg, do_update=True, persist=True)
-                    msg = f"Done. Data as of {res.run_date}."
+                    notes = [("success", f"Done. Data as of {res.run_date}.")]
                     if res.update and res.update.offline:
-                        st.warning("Every download failed (no internet?). Used cached data.")
-                    st.cache_data.clear()
-                    st.session_state["flash"] = msg
-                    st.rerun()
+                        notes.append(("warning", "Every download failed (no internet?). Used cached data."))
+                    notes += [("warning", w) for w in getattr(res, "warnings", []) or []]
+                    done(*notes)
                 except Exception as err:  # show, don't crash the app
                     st.error(f"Run failed: {err}")
         if st.button("Re-scan (no download)", width="stretch"):
@@ -119,19 +137,30 @@ with st.sidebar:
             with st.spinner("Scanning…"):
                 try:
                     res = daily(conn(), cfg, do_update=False, persist=True)
-                    st.cache_data.clear()
-                    st.session_state["flash"] = f"Scan saved for {res.run_date}."
-                    st.rerun()
+                    done(("success", f"Scan saved for {res.run_date}."),
+                         *[("warning", w) for w in getattr(res, "warnings", []) or []])
                 except Exception as err:
                     st.error(f"Scan failed: {err}")
     st.divider()
     st.caption(DISCLAIMER)
 
-if "flash" in st.session_state:
-    st.toast(st.session_state.pop("flash"))
+for kind, text in st.session_state.pop("notices", []):
+    getattr(st, kind)(text)
 
 if cfg is None:
     st.error(cfg_err)
+    if page == "Settings":   # still let the capital be fixed here
+        from swing_agent.config import set_capital
+
+        with st.form("capital_fix"):
+            amount = st.number_input("Starting capital (₹)", min_value=0.01, value=10000.0, step=1000.0, format="%.0f")
+            if st.form_submit_button("Save capital"):
+                try:
+                    set_capital(amount)
+                    done(("success", "Saved. Reloaded config.yaml."))
+                except ConfigError as err:
+                    st.error(str(err))
+        st.caption(f"Other problems: edit {DEFAULT_CONFIG_PATH} in a text editor, then reload this page.")
     st.stop()
 
 
@@ -140,6 +169,34 @@ if cfg is None:
 def latest_run() -> dict | None:
     row = conn().execute("SELECT * FROM runs WHERE status='OK' ORDER BY run_date DESC LIMIT 1").fetchone()
     return dict(row) if row else None
+
+
+def cash_warning(pf) -> None:
+    """Negative cash can only come from a config.yaml edited by hand."""
+    if pf.available_cash < -0.5:
+        st.error("Cash in hand is negative: config.yaml was edited by hand. Set your cash in hand on "
+                 "Settings → Your capital.")
+
+
+def load_portfolio():
+    """The live portfolio, or None after showing why the trade log can't be read."""
+    try:
+        return build_portfolio(db.get_trades(conn()), cfg.account.capital)
+    except PortfolioError as err:
+        st.error(f"The trade log is inconsistent: {err}. Fix it on My positions → Trade log.")
+        return None
+
+
+def position_statuses(pf):
+    """Live exit check of every open position (the same for Today and My positions)."""
+    if not pf.positions:
+        return [], None
+    frames, regime, _ = cached_frames(tuple(sorted(pf.positions)), db_stamp(), cfg.model_dump_json())
+    asof = regime.index[-1].date()
+    state = regime_at(regime, asof, cfg)
+    results = results_dates_by_symbol(conn())
+    return [(check_position(pos, frames.get(sym), asof, cfg, results.get(sym), state), pos)
+            for sym, pos in sorted(pf.positions.items())], state
 
 
 def regime_banner(run_date: str | None) -> None:
@@ -160,8 +217,11 @@ def regime_banner(run_date: str | None) -> None:
 
 def buy_form(prefill: dict | None, key: str) -> None:
     p = prefill or {}
-    sfx = f"{key}_{p.get('signal_id', 'manual')}"
-    with st.form(f"buy_{sfx}", clear_on_submit=False):
+    # Widgets keep their own value once keyed, so the key carries the prefilled values and the
+    # form generation: a new plan, or a save, gives fresh widgets instead of stale ones.
+    sfx = (f"{key}_{form_gen()}_{p.get('signal_id', 'manual')}_{p.get('symbol', '')}_{p.get('qty', '')}_"
+           f"{p.get('price', '')}_{p.get('stop', '')}")
+    with st.form(f"buy_{sfx}"):
         st.markdown(f"**Log a buy**" + (f" (from signal #{p['signal_id']})" if p.get("signal_id") else ""))
         c1, c2, c3 = st.columns(3)
         sym = c1.text_input("Symbol", value=p.get("symbol", ""), key=f"bsym_{sfx}")
@@ -173,14 +233,17 @@ def buy_form(prefill: dict | None, key: str) -> None:
                                key=f"bst_{sfx}")
         target = c5.number_input("Target (0 = 2R from fill)", min_value=0.0, value=0.0, step=0.05,
                                  key=f"btg_{sfx}")
-        when = c6.date_input("Date", value=date.today(), key=f"bd_{sfx}")
-        fees = st.number_input("Actual charges (0 = estimate)", min_value=0.0, value=0.0, step=1.0, key=f"bf_{sfx}")
+        when = c6.date_input("Date", value=date.today(), max_value=date.today(), key=f"bd_{sfx}")
+        fees = st.number_input("Actual charges (leave empty to estimate)", min_value=0.0, value=None, step=1.0,
+                               placeholder="estimate", key=f"bf_{sfx}")
         if st.form_submit_button("Save buy"):
             try:
                 res = log_buy(conn(), cfg, sym, price, int(qty), when, stop=stop or None,
-                              target=target or None, fees=fees or None)
-                st.success(f"Logged BUY #{res.trade_id}. " + " ".join(res.messages))
-                st.cache_data.clear()
+                              target=target or None, fees=fees, signal_id=p.get("signal_id"))
+                st.session_state.pop("prefill", None)
+                done(("success", f"Logged BUY #{res.trade_id}. " + " ".join(m for m in res.messages
+                                                                           if not m.startswith("Warning"))),
+                     *[("warning", m) for m in res.messages if m.startswith("Warning")])
             except (TradeError, PortfolioError) as err:
                 st.error(str(err))
 
@@ -196,19 +259,62 @@ def page_today() -> None:
         return
     rd = run["run_date"]
     c = conn()
+    pf = load_portfolio()
 
-    alerts = pd.read_sql_query("SELECT symbol, type, message, suggested_action FROM alerts WHERE run_date=?",
-                               c, params=[rd])
+    # Exit alerts are checked live against what you hold now (same as My positions).
+    statuses, _ = position_statuses(pf) if pf else ([], None)
+    alerts = [s for s, _ in statuses if s.alert]
     st.subheader(f"Exit alerts ({len(alerts)})")
-    if alerts.empty:
+    if not alerts:
         st.caption("No alerts.")
-    for a in alerts.itertuples():
-        text = f"**{a.type}** · {a.message} → {a.suggested_action}"
-        (st.error if a.type in EXIT_NOW else st.warning if a.type != "DATA" else st.info)(text)
+    for s in alerts:
+        text = f"**{s.action}** · {s.alert.message} → {s.alert.suggested_action}"
+        (st.error if s.action in EXIT_NOW else st.warning if s.action != "DATA" else st.info)(text)
+
+    upcoming = get_events(c, start=date.today(), end=date.today() + pd.Timedelta(days=14))
+    if not upcoming.empty:
+        held = set(pf.positions) if pf else set()
+        mine = upcoming[(upcoming["symbol"] == "ALL") | upcoming["symbol"].isin(held)]
+        if not mine.empty:
+            st.subheader("Coming up (next 14 days)")
+            for e in mine.itertuples():
+                st.caption(f"📅 {e.date} · {e.symbol} · {e.type}" + (f" · {e.note}" if e.note else ""))
 
     sig = pd.read_sql_query(
         "SELECT s.*, y.name, y.sector FROM signals s LEFT JOIN symbols y ON y.symbol = s.symbol "
         "WHERE s.run_date = ? ORDER BY s.score DESC", c, params=[rd])
+
+    # The signals were saved by the scan; check them against what changed since.
+    stale: list[str] = []
+    if pf is not None and not sig.empty:
+        state = regime_at(compute_regime_series(db.get_prices(c, cfg.data.index_symbol),
+                                                db.get_prices(c, cfg.data.vix_symbol), cfg), rd, cfg)
+        mult = state.risk_multiplier if state.allows_entries else 1.0
+        cash = pf.available_cash
+        results = results_dates_by_symbol(c)
+        bought = sorted(set(sig["symbol"]) & set(pf.positions))
+        if bought:
+            stale.append(f"you now hold {', '.join(bought)}")
+        for r in sig[sig["status"] == "TAKE"].itertuples():
+            if r.symbol in pf.positions:
+                continue
+            live = position_size(r.buy_zone_high, r.stop, pf.capital, cash, cfg, mult)
+            if live.qty != int(r.qty or 0):
+                stale.append(f"{r.symbol} would now be {live.qty} shares, not {int(r.qty or 0)}")
+            cash -= live.qty * r.buy_zone_high
+            rc = check_results(results.get(r.symbol), date.fromisoformat(rd))
+            if not rc.unknown and rc.within(cfg.entry.avoid_results_within_days):
+                stale.append(f"{r.symbol} now has results on {rc.next_date}")
+        for r in sig[sig["status_note"].isin([TOO_SMALL, NO_CASH])].itertuples():
+            if r.symbol in pf.positions:
+                continue
+            live = position_size(r.buy_zone_high, r.stop, pf.capital, cash, cfg, mult)
+            if live.qty:
+                stale.append(f"{r.symbol} is no longer too small ({live.qty} shares now)")
+    if stale:
+        st.warning(f"These signals were saved by the scan of {rd}, and things changed since: "
+                   + "; ".join(stale) + ". Click **Re-scan** in the sidebar to refresh them.")
+
     for status in ("TAKE", "WATCH"):
         part = sig[sig["status"] == status]
         st.subheader(f"{status} ({len(part)})")
@@ -222,6 +328,9 @@ def page_today() -> None:
         view = money_cols(view, ["buy_zone_low", "buy_zone_high", "stop", "target", "risk_amount", "est_costs"])
         view["score"] = part["score"].round(1)
         view["rr"] = part["rr"].round(1)
+        if pf is not None:
+            view["status_note"] = [("held now" if r.symbol in pf.positions else r.status_note or "")
+                                   for r in part.itertuples()]
         view = view.drop(columns=["sector"]).rename(columns={
             "symbol": "Symbol", "buy_zone_low": "Zone from", "buy_zone_high": "Zone to", "stop": "Stop",
             "target": "Target", "qty": "Qty", "risk_amount": "Risk", "rr": "R:R", "score": "Score",
@@ -240,85 +349,99 @@ def page_today() -> None:
                 warns = json.loads(r.warnings_json or "[]")
                 if warns:
                     st.caption("Warnings: " + "; ".join(warns))
-                if st.button("Log this buy", key=f"logbuy_{r.id}"):
+                if pf is not None and r.symbol in pf.positions:
+                    st.caption("You hold this now.")
+                elif status == "TAKE" and r.qty and st.button("Log this buy", key=f"logbuy_{r.id}"):
                     st.session_state["prefill"] = {"symbol": r.symbol, "price": r.buy_zone_high,
-                                                   "qty": r.qty, "stop": r.stop, "signal_id": r.id}
+                                                   "qty": int(r.qty), "stop": r.stop, "signal_id": int(r.id)}
     st.divider()
-    buy_form(st.session_state.get("prefill"), "today")
+    pre = st.session_state.get("prefill")
+    if pre and pf is not None and pre["symbol"] in pf.positions:
+        st.session_state.pop("prefill", None)
+        pre = None
+    buy_form(pre, "today")
     st.caption("Tip: also place a real stop-loss / GTT order with your broker. "
                "This tool only checks once a day after the close.")
+
+
+def trade_log_editor() -> None:
+    c = conn()
+    with st.expander("Trade log (fix mistakes)"):
+        trades = db.get_trades(c)
+        if trades.empty:
+            st.caption("No trades logged yet.")
+            return
+        st.dataframe(trades.drop(columns=["stop_initial"], errors="ignore"), hide_index=True, width="stretch")
+        tid = st.selectbox("Delete trade id", trades["id"].tolist(), key=f"del_trade_{form_gen()}")
+        if st.button("Delete this trade", type="secondary"):
+            try:
+                done(("success", " ".join(delete_trade(c, cfg, int(tid)))))
+            except TradeError as err:
+                st.error(str(err))
 
 
 def page_positions() -> None:
     st.header("My positions")
     c = conn()
-    try:
-        pf = build_portfolio(db.get_trades(c), cfg.account.capital)
-    except PortfolioError as err:
-        st.error(f"The trade log is inconsistent: {err}")
+    pf = load_portfolio()
+    if pf is None:
+        trade_log_editor()   # still reachable, so the log can be repaired
         return
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Capital", inr(pf.capital, 0))
-    m2.metric("Invested", inr(pf.invested, 0))
-    m3.metric("Cash", inr(pf.available_cash, 0))
+    m1.metric("Total capital", inr(pf.capital, 0), help="Cash in hand + invested (what you paid, charges included)")
+    m2.metric("Invested", inr(pf.invested, 0), help="What you paid for your open positions, charges included")
+    m3.metric("Cash in hand", inr(pf.available_cash, 0), help="Free to buy with. Set it on Settings.")
     m4.metric("Realised P&L", inr(pf.realised_pnl, 0))
+    cash_warning(pf)
     if not pf.positions:
         st.info("No open positions. Log a buy on the Today page.")
     else:
-        frames, regime, _ = cached_frames(tuple(sorted(pf.positions)), db_stamp(), cfg.model_dump_json())
-        asof = regime.index[-1].date()
-        state = regime_at(regime, asof, cfg)
-        rows, statuses = [], []
-        for sym, pos in sorted(pf.positions.items()):
-            s = check_position(pos, frames.get(sym), asof, cfg, None, state)
-            statuses.append((s, pos))
-            rows.append({"symbol": sym, "qty": s.qty, "entry": s.entry, "last": s.last_close, "P&L": s.pnl,
+        statuses, _ = position_statuses(pf)
+        rows = []
+        for s, pos in statuses:
+            rows.append({"symbol": s.symbol, "qty": s.qty, "entry": s.entry, "last": s.last_close,
+                         "P&L (before charges)": s.pnl,
                          "P&L %": None if s.pnl_pct is None else round(s.pnl_pct, 2),
                          "R": None if s.r_now is None else round(s.r_now, 2), "stop": s.stop, "target": s.target,
-                         "days held": s.days_held, "status": s.action})
-        df = money_cols(pd.DataFrame(rows), ["entry", "last", "P&L", "stop", "target"])
+                         "trading days held": s.days_held, "status": s.action})
+        df = money_cols(pd.DataFrame(rows), ["entry", "last", "P&L (before charges)", "stop", "target"])
         st.dataframe(df, hide_index=True, width="stretch")
+        st.caption("P&L here is price only; charges are counted when you sell (Journal and Capital include them).")
         for s, pos in statuses:
             if s.alert:
                 (st.error if s.action in EXIT_NOW else st.warning)(
                     f"**{s.action}** · {s.alert.message} → {s.alert.suggested_action}")
             if s.action == MOVE_STOP and st.button(f"Confirm: move {s.symbol} stop to breakeven "
                                                     f"{inr(pos.avg_entry)}", key=f"be_{s.symbol}"):
-                st.success(" ".join(move_stop(c, cfg, s.symbol, round(pos.avg_entry, 2))))
-                st.cache_data.clear()
+                try:
+                    done(("success", " ".join(move_stop(c, cfg, s.symbol, round(pos.avg_entry, 2)))))
+                except TradeError as err:
+                    st.error(str(err))
             for n in s.notes:
                 st.caption(f"{s.symbol}: {n}")
 
         st.subheader("Log a sell")
-        with st.form("sell"):
-            c1, c2, c3, c4 = st.columns(4)
-            sym = c1.selectbox("Symbol", sorted(pf.positions))
-            last = statuses[[p.symbol for _, p in statuses].index(sym)][0].last_close or 0.0
-            price = c2.number_input("Price", min_value=0.0, value=float(last), step=0.05)
-            qty = c3.number_input("Quantity", min_value=1, value=int(pf.positions[sym].qty), step=1)
-            when = c4.date_input("Date", value=date.today())
-            fees = st.number_input("Actual charges (0 = estimate)", min_value=0.0, value=0.0)
-            if st.form_submit_button("Save sell"):
+        # The symbol is chosen outside the form so the price and quantity below follow it.
+        sym = st.selectbox("Symbol to sell", sorted(pf.positions), key="sell_sym")
+        last = next(s.last_close for s, p in statuses if p.symbol == sym) or 0.0
+        k = f"{sym}_{form_gen()}"
+        with st.form(f"sell_{k}"):
+            c2, c3, c4 = st.columns(3)
+            price = c2.number_input("Price", min_value=0.0, value=float(last), step=0.05, key=f"spx_{k}")
+            qty = c3.number_input("Quantity", min_value=1, max_value=int(pf.positions[sym].qty),
+                                  value=int(pf.positions[sym].qty), step=1, key=f"sq_{k}")
+            when = c4.date_input("Date", value=date.today(), max_value=date.today(), key=f"sd_{k}")
+            fees = st.number_input("Actual charges (leave empty to estimate)", min_value=0.0, value=None,
+                                   placeholder="estimate", key=f"sf_{k}")
+            if st.form_submit_button(f"Save sell of {sym}"):
                 try:
-                    res = log_sell(c, cfg, sym, price, int(qty), when, fees=fees or None)
-                    st.success(f"Logged SELL #{res.trade_id}. " + " ".join(res.messages))
-                    st.cache_data.clear()
+                    res = log_sell(c, cfg, sym, price, int(qty), when, fees=fees)
+                    done(("success", f"Logged SELL #{res.trade_id}. " + " ".join(res.messages)))
                 except (TradeError, PortfolioError) as err:
                     st.error(str(err))
     st.caption("Place a real stop-loss / GTT order with your broker; this tool checks once a day.")
 
-    with st.expander("Trade log (fix mistakes)"):
-        trades = db.get_trades(c)
-        if trades.empty:
-            st.caption("No trades logged yet.")
-        else:
-            st.dataframe(trades.drop(columns=["stop_initial"], errors="ignore"), hide_index=True,
-                         width="stretch")
-            tid = st.selectbox("Delete trade id", trades["id"].tolist(), key="del_trade")
-            if st.button("Delete this trade", type="secondary"):
-                db.delete_trade(c, int(tid))
-                st.cache_data.clear()
-                st.rerun()
+    trade_log_editor()
     with st.expander("Log a buy manually"):
         buy_form(None, "positions")
 
@@ -370,10 +493,10 @@ def page_analyze() -> None:
                             index=["NSE", "BSE"].index(st.session_state.get("an_exch", "NSE")))
         text = c1.text_input("Symbol", value=st.session_state.get("an_sym", ""),
                              placeholder="e.g. TCS, RELIANCE, M&M (trading symbol, also for BSE)")
-        whatif = c2.number_input("What if my capital were (₹)", min_value=0.0, step=1000.0, format="%.0f",
+        whatif = c2.number_input("What if my cash in hand were (₹)", min_value=0.0, step=1000.0, format="%.0f",
                                  value=float(st.session_state.get("an_cap", 0.0)),
-                                 help=f"Leave at 0 to use your saved capital ({inr(cfg.account.capital, 0)}). "
-                                      "This only changes this analysis, not your saved capital.")
+                                 help="Leave at 0 to use your saved cash in hand (Settings). "
+                                      "This only changes this analysis, not your saved value.")
         c3.markdown("<div style='height:1.9rem'></div>", unsafe_allow_html=True)
         if c3.form_submit_button("Analyze", width="stretch") and text.strip():
             st.session_state["an_sym"] = text.strip()
@@ -397,7 +520,9 @@ def page_analyze() -> None:
                + (" · downloaded just now" if a.downloaded else ""))
     if a.held:
         st.info(a.held)
-    if a.is_setup:
+    if a.is_setup and a.buy_block:
+        st.warning(f"✅ **Buy setup by the rules**, but the daily scan would mark it WATCH: {a.buy_block}.")
+    elif a.is_setup:
         st.success("✅ **Buy setup by the rules**: the same as a daily-scan signal.")
     else:
         failed = [c.rule for c in a.checks if not c.passed]
@@ -442,14 +567,14 @@ def page_analyze() -> None:
         st.caption(f"{a.symbol} is not in your watchlist, so the daily scan doesn't check it.")
         if st.button(f"Add {a.symbol} to the watchlist"):
             add_to_watchlist(conn(), cfg, a.symbol, a.name, a.sector)
-            st.success(f"Added. The daily scan will include {a.symbol} from the next run.")
+            done(("success", f"Added {a.symbol} to the watchlist. The daily scan includes it from the next run."))
     if a.frame is not None:
         f = a.frame[a.frame.index >= a.frame.index[-1] - pd.DateOffset(years=5)]
         levels = [] if p is None or p.stop is None else [
             ("Entry" if p.kind == "HYPOTHETICAL" else "Buy zone top", p.buy_zone[1] if p.buy_zone else p.entry, MUTED),
             ("Stop", p.stop, CRITICAL), ("Target", p.target, GOOD)]
         price_chart(f, levels)
-    if a.is_setup and p is not None and p.qty:
+    if a.can_buy:
         buy_form({"symbol": a.symbol, "price": p.buy_zone[1], "qty": p.qty, "stop": p.stop}, f"an_{a.symbol}")
 
 
@@ -457,18 +582,21 @@ def page_chart() -> None:
     st.header("Chart")
     c = conn()
     syms = db.get_symbols(c)["symbol"].tolist()
-    pf = build_portfolio(db.get_trades(c), cfg.account.capital)
+    pf = load_portfolio()
+    if pf is None:
+        return
     syms = sorted(set(syms) | set(pf.positions))
     if not syms:
         st.info("No symbols yet.")
         return
-    default = st.session_state.get("chart_symbol")
-    if default is None:  # first TAKE signal of the latest run, else first held position
-        row = c.execute("SELECT symbol FROM signals WHERE run_date = (SELECT MAX(run_date) FROM signals) "
-                        "ORDER BY status = 'TAKE' DESC, score DESC LIMIT 1").fetchone()
-        default = row[0] if row else next(iter(sorted(pf.positions)), None)
+    if st.session_state.get("chart_symbol") not in syms:
+        # first TAKE signal of the latest successful scan, else the first held position, else the first symbol
+        row = c.execute("SELECT symbol FROM signals WHERE run_date = ? AND status = 'TAKE' "
+                        "ORDER BY score DESC LIMIT 1", [db.latest_ok_run_date(c)]).fetchone()
+        default = row[0] if row else next(iter(sorted(pf.positions)), syms[0])
+        st.session_state["chart_symbol"] = default if default in syms else syms[0]
     col1, col2 = st.columns([2, 1])
-    sym = col1.selectbox("Symbol", syms, index=syms.index(default) if default in syms else 0)
+    sym = col1.selectbox("Symbol", syms, key="chart_symbol")   # keyed: your choice survives a Re-scan
     span = col2.radio("Range", ["6M", "1Y", "2Y", "5Y"], index=1, horizontal=True)
     frames, _, _ = cached_frames((sym,), db_stamp(), cfg.model_dump_json())
     f = frames.get(sym)
@@ -597,7 +725,8 @@ def page_journal() -> None:
     m[2].metric("Expectancy", "–" if pd.isna(s["expectancy_r"]) else f"{s['expectancy_r']:+.2f} R")
     m[3].metric("Net P&L", inr(df["pnl"].sum(), 0))
     m[4].metric("Profit factor", "∞" if s["profit_factor"] == float("inf") else f"{s['profit_factor']:.2f}")
-    view = money_cols(df.rename(columns={"bars_held": "days held"}), ["entry", "exit", "charges", "pnl"])
+    view = money_cols(df.rename(columns={"bars_held": "calendar days held", "pnl": "pnl (after charges)"}),
+                      ["entry", "exit", "charges", "pnl (after charges)"])
     view["r_multiple"] = df["r_multiple"].round(2)
     st.dataframe(view, hide_index=True, width="stretch")
 
@@ -619,8 +748,7 @@ def page_events() -> None:
         if st.form_submit_button("Add event"):
             try:
                 new = add_event(c, d, sym, t, note)
-                st.success("Added." if new else "Already in the calendar.")
-                st.rerun()
+                done(("success", "Added." if new else "Already in the calendar."))
             except EventError as err:
                 st.error(str(err))
     c1, c2 = st.columns(2)
@@ -628,45 +756,49 @@ def page_events() -> None:
         eid = c1.selectbox("Delete event id", ev["id"].tolist())
         if c1.button("Delete event"):
             delete_event(c, int(eid))
-            st.rerun()
+            done(("success", f"Deleted event #{int(eid)}."))
     up = c2.file_uploader("Import CSV (date,symbol,type,note)", type="csv")
     if up is not None and c2.button("Import"):
         try:
-            added, problems = import_events(c, pd.read_csv(up, dtype=str))
-            c2.success(f"Imported {added} event(s).")
-            for p in problems:
-                c2.warning(p)
+            res = import_events(c, pd.read_csv(up, dtype=str, keep_default_na=False))
+            done(("success", res.summary() if hasattr(res, "summary") else f"Imported {res[0]} event(s)."),
+                 *[("warning", p) for p in res[1]])
         except EventError as err:
             c2.error(str(err))
 
 
 def page_settings() -> None:
-    from swing_agent.config import set_capital
+    from swing_agent.trading import set_cash_in_hand
 
     st.header("Settings")
     st.subheader("Your capital")
-    st.caption("The money you have set aside for swing trading. Every quantity and ₹-at-risk figure is "
-               "calculated from it (plus your realised profit or loss).")
+    st.caption("Enter the cash you have in hand to trade with (money not in any open position). Analyze sizes "
+               "new buys from it; each buy you log takes its cost out of it and each sale puts the money back.")
+    try:
+        pf_now = build_portfolio(db.get_trades(conn()), cfg.account.capital)
+    except PortfolioError:
+        pf_now = None
     with st.form("capital_form"):
         c1, c2 = st.columns([3, 1])
-        amount = c1.number_input("Starting capital (₹)", min_value=1.0, value=float(cfg.account.capital),
-                                 step=1000.0, format="%.0f", help="Any amount above ₹0.")
+        now = round(max(pf_now.available_cash, 0.0)) if pf_now else 0.0
+        amount = c1.number_input("Cash in hand (₹)", min_value=0.0, value=float(now), step=1000.0, format="%.0f",
+                                 key=f"cash_in_hand_{now:.0f}_{form_gen()}")
         if c2.form_submit_button("Save", width="stretch"):
             try:
-                new = set_capital(amount)
-                st.success(f"Saved. Capital is now {inr(new.account.capital, 0)}. New sizes apply from the next "
-                           "scan (click Re-scan in the sidebar to update today's signals).")
-                st.cache_data.clear()
-            except ConfigError as err:
+                set_cash_in_hand(conn(), amount)
+                done(("success", f"Saved. Cash in hand is now {inr(amount, 0)}. Analyze uses it straight away; "
+                                 "click Re-scan in the sidebar to update today's signals."))
+            except (ConfigError, TradeError, PortfolioError) as err:
                 st.error(str(err))
     a = cfg.account
     try:
         pf = build_portfolio(db.get_trades(conn()), cfg.account.capital)
         m = st.columns(4)
-        m[0].metric("Capital now", inr(pf.capital, 0), f"realised P&L {inr(pf.realised_pnl, 0)}", delta_color="off")
-        m[1].metric("Available cash", inr(pf.available_cash, 0))
+        m[0].metric("Cash in hand", inr(pf.available_cash, 0))
+        m[1].metric("Total capital", inr(pf.capital, 0), f"invested {inr(pf.invested, 0)}", delta_color="off")
         m[2].metric(f"Risk per trade ({a.risk_per_trade_pct:g}%)", inr(pf.capital * a.risk_per_trade_pct / 100, 0))
         m[3].metric(f"Max in one stock ({a.max_position_pct:g}%)", inr(pf.capital * a.max_position_pct / 100, 0))
+        cash_warning(pf)
     except PortfolioError as err:
         st.error(str(err))
     st.divider()
