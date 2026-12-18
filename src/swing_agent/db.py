@@ -1,4 +1,8 @@
-"""SQLite schema, connections and read/write helpers for ``data/market.db``."""
+"""Database schema, connections and read/write helpers.
+
+SQLite (``data/market.db``) by default. Set ``SWING_AGENT_DATABASE_URL`` to a Postgres URL (e.g.
+Supabase) to use that instead; see ``pg.py``. The SQL here is written to run on both.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +22,18 @@ log = logging.getLogger(__name__)
 
 # Override with the SWING_AGENT_DB environment variable (e.g. to experiment on a copy).
 DEFAULT_DB_PATH: Path = Path(os.environ.get("SWING_AGENT_DB") or PROJECT_ROOT / "data" / "market.db")
+DATABASE_URL_ENV = "SWING_AGENT_DATABASE_URL"
+
+
+def database_url() -> str | None:
+    """The Postgres URL when one is configured (looked up at call time), else None."""
+    return os.environ.get(DATABASE_URL_ENV) or None
+
+
+def is_postgres(conn) -> bool:
+    from .pg import PgConnection
+
+    return isinstance(conn, PgConnection)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS symbols (
@@ -45,6 +61,7 @@ CREATE TABLE IF NOT EXISTS alerts (
 CREATE TABLE IF NOT EXISTS runs (
   run_date TEXT PRIMARY KEY, started_at TEXT, finished_at TEXT,
   status TEXT, data_last_date TEXT, notes TEXT);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX IF NOT EXISTS idx_prices_date ON prices(date);
 CREATE INDEX IF NOT EXISTS idx_signals_run ON signals(run_date);
 CREATE INDEX IF NOT EXISTS idx_alerts_run ON alerts(run_date);
@@ -60,7 +77,18 @@ class DatabaseError(Exception):
 
 
 def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
-    """Open a connection (creating the folder if needed) and ensure the schema exists."""
+    """Open a connection (creating the folder if needed) and ensure the schema exists.
+
+    With no ``db_path`` and ``SWING_AGENT_DATABASE_URL`` set, returns the shared Postgres
+    connection instead. An explicit ``db_path`` is always SQLite.
+    """
+    if db_path is None and database_url():
+        from . import pg
+
+        try:
+            return pg.connect(database_url())
+        except Exception as err:  # noqa: BLE001
+            raise DatabaseError(f"Can't connect to the online database: {err}") from None
     path = Path(db_path) if db_path else Path(os.environ.get("SWING_AGENT_DB") or DEFAULT_DB_PATH)
     if str(path) != ":memory:":
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -92,8 +120,10 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     except sqlite3.OperationalError as err:
         conn.rollback()
         raise _friendly(err) from None
-    except Exception:
+    except Exception as err:
         conn.rollback()
+        if type(err).__module__.startswith("psycopg") and "Operational" in type(err).__name__:
+            raise DatabaseError(f"Database error: {err}") from None
         raise
 
 
@@ -113,6 +143,11 @@ MIGRATIONS = [
 
 def init_schema(conn: sqlite3.Connection) -> None:
     """Create all tables and indexes if they don't exist, then apply additive migrations."""
+    if is_postgres(conn):   # pg.SCHEMA already has every column
+        from .pg import SCHEMA as PG_SCHEMA
+
+        conn.executescript(PG_SCHEMA)
+        return
     conn.executescript(SCHEMA)
     for table, col, typ in MIGRATIONS:
         cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
@@ -121,7 +156,58 @@ def init_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def read_sql(conn, sql: str, params=None) -> pd.DataFrame:
+    """Run a SELECT and return a DataFrame (same result as pandas.read_sql_query on SQLite)."""
+    cur = conn.execute(sql, params or ())
+    cols = [d[0] for d in cur.description] if cur.description else []
+    return pd.DataFrame.from_records([tuple(r) for r in cur.fetchall()], columns=cols, coerce_float=True)
+
+
+# ---------------------------------------------------------------- settings
+
+def get_setting(conn, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def set_setting(conn, key: str, value: str) -> None:
+    with transaction(conn):
+        conn.execute("INSERT INTO settings(key, value) VALUES (?, ?) "
+                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(value)))
+
+
+def data_version(conn) -> int:
+    """A number that changes after every committed write (Postgres only; 0 on SQLite)."""
+    v = get_setting(conn, "data_version")
+    return int(v) if v else 0
+
+
 # ---------------------------------------------------------------- symbols
+
+def watchlist_with_extras(conn, watchlist: pd.DataFrame) -> pd.DataFrame:
+    """The watchlist CSV plus stocks added from the dashboard on an online database.
+
+    There the CSV can't be changed for good (the hosted app's files are temporary), so stocks
+    added with "Add to watchlist" are kept in the settings table and merged in here.
+    """
+    import json
+
+    extra = get_setting(conn, "watchlist_extra") if is_postgres(conn) else None
+    if not extra:
+        return watchlist
+    add = pd.DataFrame(json.loads(extra), columns=["symbol", "name", "sector"])
+    add = add[~add["symbol"].isin(set(watchlist["symbol"]))]
+    return pd.concat([watchlist, add], ignore_index=True)
+
+
+def add_watchlist_extra(conn, symbol: str, name: str, sector: str) -> None:
+    import json
+
+    rows = json.loads(get_setting(conn, "watchlist_extra") or "[]")
+    if symbol not in {r["symbol"] for r in rows}:
+        rows.append({"symbol": symbol, "name": name, "sector": sector})
+        set_setting(conn, "watchlist_extra", json.dumps(rows))
+
 
 def upsert_symbols(conn: sqlite3.Connection, watchlist: pd.DataFrame) -> None:
     """Insert/update watchlist symbols as active; mark symbols missing from the list inactive."""
@@ -140,7 +226,7 @@ def get_symbols(conn: sqlite3.Connection, active_only: bool = True) -> pd.DataFr
     sql = "SELECT symbol, name, sector, active FROM symbols"
     if active_only:
         sql += " WHERE active = 1"
-    return pd.read_sql_query(sql + " ORDER BY symbol", conn)
+    return read_sql(conn, sql + " ORDER BY symbol")
 
 
 # ---------------------------------------------------------------- prices
@@ -168,8 +254,9 @@ def upsert_prices(conn: sqlite3.Connection, symbol: str, df: pd.DataFrame) -> in
     rows = _to_rows(symbol, df)
     with transaction(conn):
         conn.executemany(
-            "INSERT OR REPLACE INTO prices(symbol, date, open, high, low, close, volume) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO prices(symbol, date, open, high, low, close, volume) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(symbol, date) DO UPDATE SET open=excluded.open, "
+            "high=excluded.high, low=excluded.low, close=excluded.close, volume=excluded.volume",
             rows,
         )
     return len(rows)
@@ -202,7 +289,7 @@ def get_prices(
     if end is not None:
         sql += " AND date <= ?"
         params.append(str(end))
-    df = pd.read_sql_query(sql + " ORDER BY date", conn, params=params)
+    df = read_sql(conn, sql + " ORDER BY date", params)
     df["date"] = pd.to_datetime(df["date"])
     return df.set_index("date")
 
@@ -223,10 +310,10 @@ def nth_last_price_date(conn: sqlite3.Connection, symbol: str, n: int) -> date |
 
 def price_summary(conn: sqlite3.Connection) -> pd.DataFrame:
     """Per-symbol bar count and first/last date."""
-    return pd.read_sql_query(
+    return read_sql(
+        conn,
         "SELECT symbol, COUNT(*) AS bars, MIN(date) AS first_date, MAX(date) AS last_date "
         "FROM prices GROUP BY symbol ORDER BY symbol",
-        conn,
     )
 
 
@@ -258,7 +345,7 @@ def insert_trade(
 
 def get_trades(conn: sqlite3.Connection) -> pd.DataFrame:
     """All trades in entry order (date, then id)."""
-    return pd.read_sql_query("SELECT * FROM trades ORDER BY date, id", conn)
+    return read_sql(conn, "SELECT * FROM trades ORDER BY date, id")
 
 
 def delete_trade(conn: sqlite3.Connection, trade_id: int) -> bool:
@@ -315,7 +402,7 @@ def start_run(conn: sqlite3.Connection, run_date: str, started_at: str) -> None:
         conn.execute(
             "INSERT INTO runs(run_date, started_at, status) VALUES (?, ?, 'RUNNING') "
             "ON CONFLICT(run_date) DO UPDATE SET started_at=excluded.started_at, status='RUNNING', "
-            "finished_at=NULL, notes=NULL WHERE runs.status IS NOT 'OK'",
+            "finished_at=NULL, notes=NULL WHERE (runs.status IS NULL OR runs.status <> 'OK')",
             (run_date, started_at),
         )
 

@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from conftest import ROOT
+from conftest import PG_TEST_URL, ROOT
 from fixtures.synthetic import make_ohlcv
 from swing_agent import db
 from swing_agent.watchlist import (
@@ -14,11 +14,13 @@ from swing_agent.watchlist import (
 TABLES = {"symbols", "prices", "events", "signals", "trades", "alerts", "runs"}
 
 
+@pytest.mark.skipif(bool(PG_TEST_URL), reason="SQLite-only check")
 def test_schema_created(conn):
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert TABLES <= names
 
 
+@pytest.mark.skipif(bool(PG_TEST_URL), reason="SQLite-only check")
 def test_trades_side_check(conn):
     import sqlite3
 

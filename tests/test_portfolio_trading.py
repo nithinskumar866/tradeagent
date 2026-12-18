@@ -3,6 +3,8 @@ from datetime import date
 import pandas as pd
 import pytest
 
+from conftest import PG_TEST_URL
+
 from swing_agent import db
 from swing_agent.portfolio import PortfolioError, build_portfolio
 from swing_agent.trading import TradeError, log_buy, log_sell, move_stop
@@ -74,6 +76,7 @@ def _signal(conn, symbol="AAA", stop=95.0, target=115.0):
         [])[0]
 
 
+@pytest.mark.skipif(bool(PG_TEST_URL), reason="SQLite-only check")
 def test_log_buy_takes_stop_from_signal_and_rebases_target(conn, cfg):
     sid = _signal(conn)
     _prices(conn)

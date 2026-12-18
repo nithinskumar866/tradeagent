@@ -14,6 +14,8 @@ from datetime import date, datetime
 import numpy as np
 import pandas as pd
 
+from . import db
+
 EVENT_TYPES = ("RESULTS", "RBI", "BUDGET", "FED", "ELECTION", "OTHER")
 
 log = logging.getLogger(__name__)
@@ -37,7 +39,7 @@ def get_events(
     if types:
         sql += f" AND type IN ({','.join('?' * len(types))})"
         params.extend(types)
-    return pd.read_sql_query(sql + " ORDER BY date, symbol", conn, params=params)
+    return db.read_sql(conn, sql + " ORDER BY date, symbol", params)
 
 
 def results_dates_by_symbol(conn: sqlite3.Connection) -> dict[str, list[date]]:
@@ -291,6 +293,8 @@ def _yf_earnings(symbol: str, limit: int = 6) -> list[date]:
 def _marker_path(conn: sqlite3.Connection):
     from pathlib import Path
 
+    if db.is_postgres(conn):
+        return None
     row = conn.execute("PRAGMA database_list").fetchone()
     db_file = row[2] if row and row[2] else ""
     return Path(db_file).with_name(".earnings_fetched") if db_file else None
@@ -317,9 +321,13 @@ def refresh_earnings(
     log = logging.getLogger(__name__)
     today = today or date.today()
     marker = _marker_path(conn)
-    if not force and marker and marker.exists():
+    if marker is not None:
+        saved = marker.read_text().strip() if marker.exists() else None
+    else:   # online database: no file next to it, so keep the date in the settings table
+        saved = db.get_setting(conn, "earnings_fetched") if db.is_postgres(conn) else None
+    if not force and saved:
         try:
-            last = date.fromisoformat(marker.read_text().strip())
+            last = date.fromisoformat(saved)
             if (today - last).days < max_age_days:
                 return f"Results dates from Yahoo are fresh (fetched {last}); skipped."
         except ValueError:
@@ -341,7 +349,10 @@ def refresh_earnings(
         got += bool(dates)
         if fetch is _yf_earnings and i % 10 == 9:
             _time.sleep(1.0)  # polite throttling
-    if update_marker and marker and (got or not failed):
-        marker.write_text(today.isoformat())
+    if update_marker and (got or not failed):
+        if marker is not None:
+            marker.write_text(today.isoformat())
+        elif db.is_postgres(conn):
+            db.set_setting(conn, "earnings_fetched", today.isoformat())
     msg = f"Results dates from Yahoo: {got}/{len(symbols)} symbols updated"
     return msg + (f"; {len(failed)} unavailable." if failed else ".")

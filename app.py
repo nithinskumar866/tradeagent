@@ -45,6 +45,38 @@ PAGES = ["Today", "Analyze", "My positions", "Chart", "Backtest", "Journal", "Ev
 st.set_page_config(page_title="Swing Agent", page_icon="📈", layout="wide")
 
 
+def _load_secrets() -> None:
+    """On Streamlit Cloud, settings come from the app's Secrets; copy them into the environment."""
+    try:
+        for key in ("SWING_AGENT_DATABASE_URL", "APP_PASSWORD"):
+            if key in st.secrets and not os.environ.get(key):
+                os.environ[key] = str(st.secrets[key])
+    except Exception:  # no secrets file (running locally)
+        pass
+
+
+def _require_password() -> None:
+    """Ask for APP_PASSWORD when one is set (always on the hosted app; usually unset locally)."""
+    import hmac
+
+    expected = os.environ.get("APP_PASSWORD")
+    if not expected or st.session_state.get("signed_in"):
+        return
+    st.title("📈 Swing Agent")
+    with st.form("sign_in"):
+        given = st.text_input("Password", type="password")
+        if st.form_submit_button("Sign in"):
+            if hmac.compare_digest(given.encode(), expected.encode()):
+                st.session_state["signed_in"] = True
+                st.rerun()
+            st.error("Wrong password.")
+    st.stop()
+
+
+_load_secrets()
+_require_password()
+
+
 # ---------------------------------------------------------------- data access
 
 def conn():
@@ -53,7 +85,9 @@ def conn():
 
 
 def db_stamp() -> float:
-    """Changes whenever the DB file changes, used as a cache key."""
+    """Changes whenever the database changes, used as a cache key."""
+    if db.database_url():   # online database: a counter bumped by every committed write
+        return float(db.data_version(conn()))
     path = Path(os.environ.get("SWING_AGENT_DB") or db.DEFAULT_DB_PATH)
     stamps = [p.stat().st_mtime for p in (path, Path(str(path) + "-wal")) if p.exists()]
     return max(stamps) if stamps else 0.0
@@ -280,9 +314,9 @@ def page_today() -> None:
             for e in mine.itertuples():
                 st.caption(f"📅 {e.date} · {e.symbol} · {e.type}" + (f" · {e.note}" if e.note else ""))
 
-    sig = pd.read_sql_query(
-        "SELECT s.*, y.name, y.sector FROM signals s LEFT JOIN symbols y ON y.symbol = s.symbol "
-        "WHERE s.run_date = ? ORDER BY s.score DESC", c, params=[rd])
+    sig = db.read_sql(
+        c, "SELECT s.*, y.name, y.sector FROM signals s LEFT JOIN symbols y ON y.symbol = s.symbol "
+        "WHERE s.run_date = ? ORDER BY s.score DESC", [rd])
 
     # The signals were saved by the scan; check them against what changed since.
     stale: list[str] = []
@@ -803,7 +837,11 @@ def page_settings() -> None:
         st.error(str(err))
     st.divider()
     st.subheader("config.yaml")
-    st.caption("Everything else is read-only here. Edit config.yaml in a text editor, then reload this page.")
+    if db.database_url():
+        st.caption("Online database: your capital is saved there, so the capital line below is not used. "
+                   "Other settings come from config.yaml in the GitHub repository.")
+    else:
+        st.caption("Everything else is read-only here. Edit config.yaml in a text editor, then reload this page.")
     try:
         load_config()
         st.success("config.yaml is valid.")

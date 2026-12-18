@@ -3,6 +3,8 @@ from datetime import date
 import pandas as pd
 import pytest
 
+from conftest import PG_TEST_URL
+
 from fixtures.patterns import downtrend_series, index_series, pullback_series
 from fixtures.synthetic import FakeSource
 from swing_agent import db
@@ -65,6 +67,7 @@ def test_setup_stock_gets_rule_plan_and_target_date(conn, setup_db):
     assert "BUY SETUP" in text and "Approximate target date" in text and "Not investment advice" in text
 
 
+@pytest.mark.skipif(bool(PG_TEST_URL), reason="SQLite-only check")
 def test_other_stock_is_downloaded_and_gets_hypothetical_plan(conn, setup_db):
     cfg, src, tmp = setup_db
     a = analyze_symbol(conn, cfg, "DOWN", source=src, reports_dir=tmp)

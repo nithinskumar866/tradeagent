@@ -30,3 +30,29 @@ def conn(tmp_path):
     c = db.connect(tmp_path / "test.db")
     yield c
     c.close()
+
+
+# Run the whole suite against Postgres too:  SWING_AGENT_TEST_PG=postgresql://... pytest
+# Every connection (including ones opened with an explicit SQLite path) then goes to an empty
+# Postgres database, so the same tests check the online-database code path.
+PG_TEST_URL = __import__("os").environ.get("SWING_AGENT_TEST_PG")
+
+
+@pytest.fixture(autouse=True)
+def _postgres_backend(monkeypatch):
+    if not PG_TEST_URL:
+        yield
+        return
+    import psycopg
+
+    from swing_agent import pg
+
+    pg.forget()
+    with psycopg.connect(PG_TEST_URL, autocommit=True) as c:
+        c.execute("DROP SCHEMA public CASCADE")
+        c.execute("CREATE SCHEMA public")
+    monkeypatch.setenv("SWING_AGENT_DATABASE_URL", PG_TEST_URL)
+    real_connect = db.connect
+    monkeypatch.setattr(db, "connect", lambda db_path=None: real_connect(None))
+    yield
+    pg.forget()

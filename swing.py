@@ -65,8 +65,8 @@ def cmd_init(args, cfg) -> int:
     from swing_agent import db
     from swing_agent.watchlist import load_watchlist
 
-    wl = load_watchlist(cfg.watchlist_path)
     conn = db.connect()
+    wl = db.watchlist_with_extras(conn, load_watchlist(cfg.watchlist_path))
     db.upsert_symbols(conn, wl)
     print(f"Database ready at {db.DEFAULT_DB_PATH}")
     print(f"Watchlist loaded: {len(wl)} symbols from {cfg.watchlist_path}")
@@ -82,7 +82,7 @@ def cmd_update(args, cfg) -> int:
     from swing_agent.watchlist import load_watchlist
 
     conn = db.connect()
-    db.upsert_symbols(conn, load_watchlist(cfg.watchlist_path))
+    db.upsert_symbols(conn, db.watchlist_with_extras(conn, load_watchlist(cfg.watchlist_path)))
     report = _fetcher(cfg, conn).update(full=args.full)
     _print_update_report(report, "Data update")
     return 1 if report.offline else 0

@@ -287,7 +287,8 @@ def _remember_symbol(conn: sqlite3.Connection, sym: str, source) -> None:
             sector = nse_sector(info.get("sector"), info.get("industry"))
         except Exception as err:  # noqa: BLE001
             log.info("No company info for %s: %s", sym, err)
-    conn.execute("INSERT OR IGNORE INTO symbols(symbol, name, sector, active) VALUES (?, ?, ?, 0)",
+    conn.execute("INSERT INTO symbols(symbol, name, sector, active) VALUES (?, ?, ?, 0) "
+                 "ON CONFLICT(symbol) DO NOTHING",
                  (sym, name, sector))
     conn.commit()
 
@@ -463,12 +464,15 @@ def add_to_watchlist(conn: sqlite3.Connection, cfg: Config, symbol: str, name: s
 
     sym = clean_symbol(symbol)
     path = cfg.watchlist_path
-    wl = load_watchlist(path)
+    wl = db.watchlist_with_extras(conn, load_watchlist(path))
     if sym in set(wl["symbol"]):
         return False
-    wl = pd.concat([wl, pd.DataFrame([{"symbol": sym, "name": name or sym, "sector": sector or "Unknown"}])],
-                   ignore_index=True)
-    wl.to_csv(path, index=False)
+    row = {"symbol": sym, "name": name or sym, "sector": sector or "Unknown"}
+    wl = pd.concat([wl, pd.DataFrame([row])], ignore_index=True)
+    if db.is_postgres(conn):
+        db.add_watchlist_extra(conn, **row)
+    else:
+        wl.to_csv(path, index=False)
     db.upsert_symbols(conn, wl)
     return True
 

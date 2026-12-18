@@ -180,7 +180,7 @@ def daily(
     update: UpdateReport | None = None
     event_warnings: list[str] = []
     if do_update:
-        db.upsert_symbols(conn, load_watchlist(cfg.watchlist_path))
+        db.upsert_symbols(conn, db.watchlist_with_extras(conn, load_watchlist(cfg.watchlist_path)))
         update = DataFetcher(conn, source or get_source(cfg.data.source), cfg).update()
         if cfg.data.fetch_results_dates and not update.offline:
             note = refresh_earnings(conn, db.get_symbols(conn)["symbol"].tolist(), today)

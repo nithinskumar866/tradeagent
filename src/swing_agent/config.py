@@ -200,7 +200,29 @@ def load_config(path: str | Path | None = None) -> Config:
         raise ConfigError(f"config.yaml is not valid YAML: {err}") from None
     if not isinstance(raw, dict):
         raise ConfigError("config.yaml must contain a mapping of sections (account, universe, ...).")
+    if path is None:
+        saved = _saved_capital()
+        if saved is not None and isinstance(raw.get("account"), dict):
+            raw["account"]["capital"] = saved
     return parse_config(raw)
+
+
+def _online_db() -> bool:
+    """True when an online (Postgres) database is configured. Its file system may be temporary
+    (Streamlit Cloud), so the capital is saved in the database instead of config.yaml."""
+    return bool(os.environ.get("SWING_AGENT_DATABASE_URL"))
+
+
+def _saved_capital() -> float | None:
+    if not _online_db():
+        return None
+    from . import db   # imported here: db imports this module
+
+    value = db.get_setting(db.connect(), "capital")
+    try:
+        return float(value) if value is not None else None
+    except ValueError:
+        return None
 
 
 _TOP_LEVEL_ACCOUNT = re.compile(r"^account[ \t]*:[ \t]*(#.*)?$")
@@ -262,6 +284,19 @@ def set_capital(amount: float, path: str | Path | None = None) -> Config:
     cfg_path = Path(path) if path else DEFAULT_CONFIG_PATH
     if not cfg_path.exists():
         raise ConfigError(f"Config file not found: {cfg_path}")
+    if path is None and _online_db():
+        try:
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as err:
+            raise ConfigError(f"config.yaml is not valid YAML: {err}") from None
+        if not isinstance(raw, dict) or not isinstance(raw.get("account"), dict):
+            raise ConfigError("config.yaml must contain an account section.")
+        raw["account"]["capital"] = value_f
+        parsed = parse_config(raw)
+        from . import db
+
+        db.set_setting(db.connect(), "capital", repr(value_f))
+        return parsed
     raw_bytes = cfg_path.read_bytes()
     text = raw_bytes.decode("utf-8")
     span = _find_capital_value(text)
